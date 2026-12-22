@@ -21,9 +21,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"
-      - name: Build debug APK
+      - name: Build and test debug APK
         working-directory: android
-        run: gradle assembleDebug -PversionCode=${{ github.run_number }}
+        run: gradle testDebugUnitTest assembleDebug -PversionCode=${{ github.run_number }}
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -31,6 +31,7 @@ jobs:
           SHORT_SHA="${GITHUB_SHA::7}"
           TAG="android-${{ github.run_number }}-${SHORT_SHA}"
           gh release create "$TAG" android/app/build/outputs/apk/debug/app-debug.apk \
+            --target "$GITHUB_SHA" \
             --prerelease \
             --title "$TAG" \
             --generate-notes
