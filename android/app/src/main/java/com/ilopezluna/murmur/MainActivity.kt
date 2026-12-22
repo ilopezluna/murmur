@@ -66,6 +66,7 @@ private fun MurmurApp() {
     val prefs = remember { context.getSharedPreferences("murmur_prefs", 0) }
 
     var serverUrl by remember { mutableStateOf(prefs.getString("server_url", "http://192.168.1.100:8787") ?: "") }
+    var apiToken by remember { mutableStateOf(prefs.getString("api_token", "") ?: "") }
     var capturing by remember { mutableStateOf(CaptureService.isCapturing.get()) }
     var retentionEnabled by remember { mutableStateOf(true) }
     var entries by remember { mutableStateOf<List<TimelineEntry>>(emptyList()) }
@@ -87,8 +88,10 @@ private fun MurmurApp() {
     }
 
     LaunchedEffect(Unit) {
-        api.fetchTimeline(serverUrl).onSuccess { entries = it }
-        api.fetchRetention(serverUrl).onSuccess { retentionEnabled = it.enabled }
+        if (apiToken.isNotBlank()) {
+            api.fetchTimeline(serverUrl, apiToken).onSuccess { entries = it }
+            api.fetchRetention(serverUrl, apiToken).onSuccess { retentionEnabled = it.enabled }
+        }
     }
 
     Scaffold { padding ->
@@ -109,6 +112,17 @@ private fun MurmurApp() {
                     prefs.edit().putString("server_url", it).apply()
                 },
                 label = { Text("Mac server URL") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = apiToken,
+                onValueChange = {
+                    apiToken = it
+                    prefs.edit().putString("api_token", it).apply()
+                },
+                label = { Text("API token (MURMUR_API_TOKEN)") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -150,10 +164,10 @@ private fun MurmurApp() {
                     onClick = {
                         scope.launch {
                             statusText = "Syncing..."
-                            api.syncPendingClips(serverUrl, CaptureService.pendingClipsDir(context))
+                            api.syncPendingClips(serverUrl, apiToken, CaptureService.pendingClipsDir(context))
                                 .onSuccess { count ->
                                     statusText = "Synced $count clip(s)"
-                                    api.fetchTimeline(serverUrl).onSuccess { entries = it }
+                                    api.fetchTimeline(serverUrl, apiToken).onSuccess { entries = it }
                                 }
                                 .onFailure { statusText = it.message ?: "Sync failed" }
                         }
@@ -177,7 +191,7 @@ private fun MurmurApp() {
                     onCheckedChange = { enabled ->
                         retentionEnabled = enabled
                         scope.launch {
-                            api.updateRetention(serverUrl, RetentionSettings(enabled, 30))
+                            api.updateRetention(serverUrl, apiToken, RetentionSettings(enabled, 30))
                                 .onFailure { statusText = it.message ?: "Failed to update retention" }
                         }
                     },
@@ -229,10 +243,10 @@ private fun MurmurApp() {
                         val chosen = nameInput.trim()
                         if (chosen.isNotEmpty()) {
                             scope.launch {
-                                api.labelSpeaker(serverUrl, target.clusterId, chosen)
+                                api.labelSpeaker(serverUrl, apiToken, target.clusterId, chosen)
                                     .onSuccess {
                                         labelingTarget = null
-                                        api.fetchTimeline(serverUrl).onSuccess { entries = it }
+                                        api.fetchTimeline(serverUrl, apiToken).onSuccess { entries = it }
                                     }
                                     .onFailure { statusText = it.message ?: "Labeling failed" }
                             }

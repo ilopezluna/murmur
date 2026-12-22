@@ -54,6 +54,14 @@ pub struct TranscriptSegment {
     pub suggested_name: Option<String>,
 }
 
+/// Staged batch of speaker updates and transcript segments ready to commit atomically.
+#[derive(Debug, Clone)]
+pub struct PlannedBatch {
+    pub touched_clusters: Vec<SpeakerCluster>,
+    pub segments: Vec<TranscriptSegment>,
+    pub new_cluster_count: usize,
+}
+
 /// Authoritative in-memory registry for speaker clustering and retroactive labeling.
 #[derive(Debug, Clone)]
 pub struct SpeakerRegistry {
@@ -135,6 +143,94 @@ impl SpeakerRegistry {
         };
 
         Ok((cluster, segment, is_new))
+    }
+
+    /// Computes cluster updates and segments for a batch without mutating `self` or cloning past segments.
+    pub fn plan_batch(&self, items: &[(String, Embedding)]) -> Result<PlannedBatch, SpeakerError> {
+        let mut working_clusters = self.clusters.clone();
+        let mut next_unknown = self.next_unknown_index;
+        let mut next_seg_id = self.segments.len() + 1;
+        let mut touched_ids = Vec::new();
+        let mut segments = Vec::with_capacity(items.len());
+
+        for (text, embedding) in items {
+            if embedding.is_empty() {
+                return Err(SpeakerError::EmptyEmbedding);
+            }
+
+            let best = working_clusters
+                .iter()
+                .enumerate()
+                .map(|(idx, cluster)| (idx, cosine_similarity(&cluster.centroid, embedding)))
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+
+            let (cluster_id, suggested_name) = match best {
+                Some((idx, score)) if score >= self.match_threshold => {
+                    working_clusters[idx].add_sample(embedding);
+                    let id = working_clusters[idx].id.clone();
+                    (id, None)
+                }
+                Some((idx, score)) if score >= self.suggestion_threshold => {
+                    let suggestion = working_clusters[idx].display_name.clone();
+                    let id = format!("Unknown #{next_unknown}");
+                    next_unknown += 1;
+                    working_clusters.push(SpeakerCluster {
+                        id: id.clone(),
+                        display_name: None,
+                        centroid: embedding.clone(),
+                        sample_count: 1,
+                    });
+                    (id, suggestion)
+                }
+                _ => {
+                    let id = format!("Unknown #{next_unknown}");
+                    next_unknown += 1;
+                    working_clusters.push(SpeakerCluster {
+                        id: id.clone(),
+                        display_name: None,
+                        centroid: embedding.clone(),
+                        sample_count: 1,
+                    });
+                    (id, None)
+                }
+            };
+
+            if !touched_ids.contains(&cluster_id) {
+                touched_ids.push(cluster_id.clone());
+            }
+
+            segments.push(TranscriptSegment {
+                id: next_seg_id,
+                text: text.clone(),
+                cluster_id,
+                suggested_name,
+            });
+            next_seg_id += 1;
+        }
+
+        let touched_clusters = working_clusters
+            .into_iter()
+            .filter(|c| touched_ids.contains(&c.id))
+            .collect();
+
+        Ok(PlannedBatch {
+            touched_clusters,
+            segments,
+            new_cluster_count: next_unknown - self.next_unknown_index,
+        })
+    }
+
+    /// Applies a previously planned batch after external persistence has succeeded.
+    pub fn commit_batch(&mut self, batch: PlannedBatch) {
+        self.next_unknown_index += batch.new_cluster_count;
+        for cluster in batch.touched_clusters {
+            if let Some(existing) = self.clusters.iter_mut().find(|c| c.id == cluster.id) {
+                *existing = cluster;
+            } else {
+                self.clusters.push(cluster);
+            }
+        }
+        self.segments.extend(batch.segments);
     }
 
     /// Applies a previously planned ingest after external persistence has succeeded.
