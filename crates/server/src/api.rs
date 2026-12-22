@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -20,6 +20,9 @@ use crate::db::{DbError, SqliteStore, TimelineEntry};
 use crate::pipeline::{
     PipelineError, PipelineProcessor, SpeakerEmbedder, Transcriber, VoiceActivityDetector,
 };
+
+/// Maximum WAV payload accepted by `POST /api/clips` (64 MiB, ~34 min at 16 kHz mono PCM16).
+pub const MAX_CLIP_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Shared authoritative application state.
 pub struct AppState<V, T, E> {
@@ -104,7 +107,10 @@ where
     E: SpeakerEmbedder + 'static,
 {
     let protected = Router::new()
-        .route("/api/clips", post(upload_clip::<V, T, E>))
+        .route(
+            "/api/clips",
+            post(upload_clip::<V, T, E>).layer(DefaultBodyLimit::max(MAX_CLIP_UPLOAD_BYTES)),
+        )
         .route("/api/timeline", get(get_timeline::<V, T, E>))
         .route("/api/speakers/{cluster_id}/label", post(label_speaker::<V, T, E>))
         .route(
@@ -379,7 +385,7 @@ mod tests {
         }
     }
 
-    fn make_wav_bytes() -> Vec<u8> {
+    fn make_wav_bytes_with_samples(sample_count: usize) -> Vec<u8> {
         let mut buf = std::io::Cursor::new(Vec::new());
         let spec = hound::WavSpec {
             channels: 1,
@@ -389,7 +395,7 @@ mod tests {
         };
         {
             let mut writer = hound::WavWriter::new(&mut buf, spec).unwrap();
-            for i in 0..8_000 {
+            for i in 0..sample_count {
                 let t = i as f32 / TARGET_SAMPLE_RATE as f32;
                 let s = (0.25 * (2.0 * PI * 330.0 * t).sin() * i16::MAX as f32) as i16;
                 writer.write_sample(s).unwrap();
@@ -397,6 +403,10 @@ mod tests {
             writer.finalize().unwrap();
         }
         buf.into_inner()
+    }
+
+    fn make_wav_bytes() -> Vec<u8> {
+        make_wav_bytes_with_samples(8_000)
     }
 
     fn test_state(clips_dir: PathBuf) -> Arc<AppState<EnergyVad, TestTranscriber, TestEmbedder>> {
@@ -541,5 +551,25 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].speaker_label, "Daniela");
         assert_eq!(entries[0].text, "Hola des d'Android");
+    }
+
+    #[tokio::test]
+    async fn upload_clip_accepts_payloads_larger_than_default_2mib_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(test_state(dir.path().join("clips")));
+
+        // 1,100,000 PCM16 samples ~= 2.2 MB, exceeding Axum's default 2 MiB body limit.
+        let large_wav = make_wav_bytes_with_samples(1_100_000);
+        assert!(large_wav.len() > 2 * 1024 * 1024);
+
+        let upload_req = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "large-clip")
+            .body(Body::from(large_wav))
+            .unwrap();
+        let res = app.oneshot(upload_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
     }
 }

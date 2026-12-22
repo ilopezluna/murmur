@@ -9,7 +9,13 @@ class EnergyVad(
     private val rmsThreshold: Float = 0.02f,
     private val minSpeechFrames: Int = 5,
     private val hangoverFrames: Int = 10,
+    private val maxSpeechFrames: Int = 2_000,
 ) {
+    init {
+        require(maxSpeechFrames >= minSpeechFrames) {
+            "maxSpeechFrames ($maxSpeechFrames) must be >= minSpeechFrames ($minSpeechFrames)"
+        }
+    }
     private val activeBuffer = ArrayList<Short>()
     private var inSpeech = false
     private var speechFrames = 0
@@ -34,6 +40,9 @@ class EnergyVad(
             speechFrames += 1
             silenceFrames = 0
             for (s in frame) activeBuffer.add(s)
+            if (speechFrames >= maxSpeechFrames) {
+                return flush()
+            }
             return null
         }
 
