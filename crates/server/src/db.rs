@@ -61,7 +61,8 @@ impl SqliteStore {
             CREATE TABLE IF NOT EXISTS audio_clips (
                 id TEXT PRIMARY KEY,
                 file_path TEXT NOT NULL,
-                recorded_at TEXT NOT NULL
+                recorded_at TEXT NOT NULL,
+                pending_deletion INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS segments (
@@ -132,6 +133,9 @@ impl SqliteStore {
     }
 
     /// Ingests a speech segment through `registry` and persists the updated cluster and segment.
+    ///
+    /// Mutates `registry` only after the SQLite transaction commits so failed writes never
+    /// leave in-memory state ahead of the database.
     pub fn record_segment(
         &mut self,
         registry: &mut SpeakerRegistry,
@@ -140,8 +144,9 @@ impl SqliteStore {
         clip_id: Option<&str>,
         recorded_at: DateTime<Utc>,
     ) -> Result<TranscriptSegment, DbError> {
-        let segment = registry.ingest_segment(text, embedding)?.clone();
-        let cluster = registry
+        let mut staged = registry.clone();
+        let segment = staged.ingest_segment(text, embedding)?.clone();
+        let cluster = staged
             .clusters()
             .iter()
             .find(|c| c.id == segment.cluster_id)
@@ -177,10 +182,13 @@ impl SqliteStore {
         )?;
         tx.commit()?;
 
+        *registry = staged;
         Ok(segment)
     }
 
     /// Persists a user-assigned speaker name for a cluster (e.g., `Unknown #1` -> `Daniela`).
+    ///
+    /// Mutates `registry` only after the database update succeeds.
     pub fn label_cluster(
         &mut self,
         registry: &mut SpeakerRegistry,
@@ -188,11 +196,13 @@ impl SqliteStore {
         name: impl Into<String>,
     ) -> Result<(), DbError> {
         let name = name.into();
-        registry.label_cluster(cluster_id, &name)?;
+        let mut staged = registry.clone();
+        staged.label_cluster(cluster_id, &name)?;
         self.conn.execute(
             "UPDATE speakers SET display_name = ?1 WHERE id = ?2",
             params![name.trim(), cluster_id],
         )?;
+        *registry = staged;
         Ok(())
     }
 
@@ -210,11 +220,11 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Lists all stored audio clips for retention evaluation.
+    /// Lists all active (non-pending-deletion) audio clips for retention evaluation.
     pub fn list_clips(&self) -> Result<Vec<ClipRecord>, DbError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, recorded_at FROM audio_clips ORDER BY recorded_at ASC")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, recorded_at FROM audio_clips WHERE pending_deletion = 0 ORDER BY recorded_at ASC",
+        )?;
         let rows = stmt
             .query_map([], |row| {
                 let id: String = row.get(0)?;
@@ -233,10 +243,14 @@ impl SqliteStore {
             .collect()
     }
 
-    /// Deletes expired clip records and returns their file paths for disk cleanup.
-    pub fn purge_clips(&mut self, clip_ids: &[String]) -> Result<Vec<String>, DbError> {
+    /// Marks expired clips as pending deletion and returns `(id, file_path)` pairs so
+    /// disk cleanup can be retried safely if interrupted before completion.
+    pub fn mark_clips_for_deletion(
+        &mut self,
+        clip_ids: &[String],
+    ) -> Result<Vec<(String, String)>, DbError> {
         let tx = self.conn.transaction()?;
-        let mut paths = Vec::with_capacity(clip_ids.len());
+        let mut targets = Vec::with_capacity(clip_ids.len());
         for id in clip_ids {
             let path: Option<String> = tx
                 .query_row(
@@ -246,12 +260,33 @@ impl SqliteStore {
                 )
                 .optional()?;
             if let Some(p) = path {
-                tx.execute("DELETE FROM audio_clips WHERE id = ?1", params![id])?;
-                paths.push(p);
+                tx.execute(
+                    "UPDATE audio_clips SET pending_deletion = 1 WHERE id = ?1",
+                    params![id],
+                )?;
+                targets.push((id.clone(), p));
             }
         }
         tx.commit()?;
-        Ok(paths)
+        Ok(targets)
+    }
+
+    /// Lists clips marked `pending_deletion = 1` whose files still need to be removed from disk.
+    pub fn list_pending_deletions(&self) -> Result<Vec<(String, String)>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, file_path FROM audio_clips WHERE pending_deletion = 1 ORDER BY recorded_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Removes a clip row after its file has been deleted from disk.
+    pub fn confirm_clip_deleted(&self, clip_id: &str) -> Result<(), DbError> {
+        self.conn
+            .execute("DELETE FROM audio_clips WHERE id = ?1", params![clip_id])?;
+        Ok(())
     }
 
     /// Reads the persisted audio retention policy (defaults to enabled, 30 days).
@@ -281,18 +316,20 @@ impl SqliteStore {
         })
     }
 
-    /// Persists the user's audio retention preference.
-    pub fn set_retention_policy(&self, policy: &RetentionPolicy) -> Result<(), DbError> {
-        self.conn.execute(
+    /// Persists the user's audio retention preference atomically.
+    pub fn set_retention_policy(&mut self, policy: &RetentionPolicy) -> Result<(), DbError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "INSERT INTO settings (key, value) VALUES ('retention_enabled', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![if policy.enabled { "true" } else { "false" }],
         )?;
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO settings (key, value) VALUES ('retention_days', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![policy.max_age_days.to_string()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -345,14 +382,41 @@ mod tests {
         assert_eq!(eval.expired_ids, vec!["c-old"]);
         assert_eq!(eval.retained_ids, vec!["c-new"]);
 
-        let purged = store.purge_clips(&eval.expired_ids).unwrap();
-        assert_eq!(purged, vec!["/tmp/old.opus"]);
+        let to_delete = store.mark_clips_for_deletion(&eval.expired_ids).unwrap();
+        assert_eq!(
+            to_delete,
+            vec![("c-old".to_string(), "/tmp/old.opus".to_string())]
+        );
         assert_eq!(store.list_clips().unwrap().len(), 1);
+        assert_eq!(store.list_pending_deletions().unwrap(), to_delete);
+
+        store.confirm_clip_deleted("c-old").unwrap();
+        assert!(store.list_pending_deletions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_record_segment_does_not_mutate_registry() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let mut registry = store.load_registry().unwrap();
+        let now = Utc::now();
+
+        let err = store
+            .record_segment(
+                &mut registry,
+                "Orphan clip",
+                vec![1.0, 0.0, 0.0],
+                Some("missing-clip-id"),
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(err, DbError::Sqlite(_)));
+        assert!(registry.segments().is_empty());
+        assert!(registry.clusters().is_empty());
     }
 
     #[test]
     fn retention_policy_can_be_disabled() {
-        let store = SqliteStore::open_in_memory().unwrap();
+        let mut store = SqliteStore::open_in_memory().unwrap();
         store
             .set_retention_policy(&RetentionPolicy {
                 enabled: false,
