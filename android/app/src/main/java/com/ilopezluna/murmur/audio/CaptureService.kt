@@ -17,6 +17,10 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.ilopezluna.murmur.MainActivity
+import com.konovalov.vad.silero.VadSilero
+import com.konovalov.vad.silero.config.FrameSize
+import com.konovalov.vad.silero.config.Mode
+import com.konovalov.vad.silero.config.SampleRate
 import java.io.File
 import java.time.Instant
 import java.util.UUID
@@ -64,7 +68,7 @@ class CaptureService : Service() {
     }
 
     private fun captureLoop() {
-        val frameSamples = 480 // 30 ms at 16 kHz
+        val frameSamples = FrameSize.FRAME_SIZE_512.value // 32 ms at 16 kHz (Silero VAD)
         val minBuffer = AudioRecord.getMinBufferSize(
             WavWriter.SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
@@ -72,14 +76,22 @@ class CaptureService : Service() {
         ).coerceAtLeast(frameSamples * 4)
 
         val recorder = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
             WavWriter.SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
             minBuffer,
         )
 
-        val vad = EnergyVad()
+        val sileroVad = VadSilero(
+            context = this,
+            sampleRate = SampleRate.SAMPLE_RATE_16K,
+            frameSize = FrameSize.FRAME_SIZE_512,
+            mode = Mode.NORMAL,
+            silenceDurationMs = 0,
+            speechDurationMs = 0,
+        )
+        val segmenter = SpeechSegmenter(detector = sileroVad::isSpeech)
         val frame = ShortArray(frameSamples)
         val clipsDir = pendingClipsDir(this).apply { mkdirs() }
 
@@ -88,13 +100,14 @@ class CaptureService : Service() {
             while (running.get() && !Thread.currentThread().isInterrupted) {
                 val read = recorder.read(frame, 0, frame.size)
                 if (read == frame.size) {
-                    vad.feedFrame(frame)?.let { clip -> saveClip(clipsDir, clip) }
+                    segmenter.feedFrame(frame)?.let { clip -> saveClip(clipsDir, clip) }
                 }
             }
-            vad.flush()?.let { clip -> saveClip(clipsDir, clip) }
+            segmenter.flush()?.let { clip -> saveClip(clipsDir, clip) }
         } finally {
             runCatching { recorder.stop() }
             recorder.release()
+            runCatching { sileroVad.close() }
         }
     }
 

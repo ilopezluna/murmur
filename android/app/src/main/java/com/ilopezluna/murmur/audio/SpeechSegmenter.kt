@@ -1,21 +1,40 @@
 package com.ilopezluna.murmur.audio
 
-import kotlin.math.sqrt
+/**
+ * Classifies a single 16 kHz mono PCM frame as speech or non-speech.
+ */
+fun interface FrameSpeechDetector {
+    fun isSpeech(frame: ShortArray): Boolean
+}
 
 /**
- * Lightweight on-device RMS energy VAD so silence is never stored or uploaded.
+ * Buffers speech frames detected by a VAD (e.g., Silero VAD) with a pre-roll ring buffer
+ * so utterance onsets are never clipped, a natural-pause hangover so sentences stay intact,
+ * and a maximum duration cap to bound upload size.
+ *
+ * Defaults target 512-sample frames (32 ms at 16 kHz):
+ * - [preRollFrames] = 13 (~416 ms)
+ * - [minSpeechFrames] = 5 (~160 ms)
+ * - [hangoverFrames] = 38 (~1.22 s)
+ * - [maxSpeechFrames] = 1_875 (~60 s)
  */
-class EnergyVad(
-    private val rmsThreshold: Float = 0.02f,
+class SpeechSegmenter(
+    private val detector: FrameSpeechDetector,
+    private val preRollFrames: Int = 13,
     private val minSpeechFrames: Int = 5,
-    private val hangoverFrames: Int = 10,
-    private val maxSpeechFrames: Int = 2_000,
+    private val hangoverFrames: Int = 38,
+    private val maxSpeechFrames: Int = 1_875,
 ) {
     init {
+        require(preRollFrames >= 0) { "preRollFrames ($preRollFrames) must be >= 0" }
+        require(minSpeechFrames >= 1) { "minSpeechFrames ($minSpeechFrames) must be >= 1" }
+        require(hangoverFrames >= 0) { "hangoverFrames ($hangoverFrames) must be >= 0" }
         require(maxSpeechFrames >= minSpeechFrames) {
             "maxSpeechFrames ($maxSpeechFrames) must be >= minSpeechFrames ($minSpeechFrames)"
         }
     }
+
+    private val preRollBuffer = ArrayDeque<ShortArray>(preRollFrames.coerceAtLeast(1))
     private val activeBuffer = ArrayList<Short>()
     private var inSpeech = false
     private var bufferedFrames = 0
@@ -24,21 +43,17 @@ class EnergyVad(
     private var continuationFromSplit = false
 
     /**
-     * Feeds a 30 ms frame (480 samples at 16 kHz).
-     * Returns a completed speech clip when a speaker pauses, or `null` otherwise.
+     * Feeds a PCM frame (e.g. 512 samples = 32 ms at 16 kHz).
+     * Returns a completed speech clip when the speaker pauses or the max clip duration is reached.
      */
     fun feedFrame(frame: ShortArray): ShortArray? {
         if (frame.isEmpty()) return null
 
-        var sumSquares = 0.0
-        for (sample in frame) {
-            val normalized = sample / 32768.0
-            sumSquares += normalized * normalized
-        }
-        val rms = sqrt(sumSquares / frame.size).toFloat()
-
-        if (rms >= rmsThreshold) {
-            inSpeech = true
+        if (detector.isSpeech(frame)) {
+            if (!inSpeech) {
+                inSpeech = true
+                drainPreRollIntoActive()
+            }
             speechFrames += 1
             silenceFrames = 0
             appendFrame(frame)
@@ -57,8 +72,10 @@ class EnergyVad(
             if (bufferedFrames >= maxSpeechFrames) {
                 return splitAtLimit()
             }
+            return null
         }
 
+        recordPreRoll(frame)
         return null
     }
 
@@ -71,6 +88,21 @@ class EnergyVad(
         }
         resetState()
         return result
+    }
+
+    private fun recordPreRoll(frame: ShortArray) {
+        if (preRollFrames == 0) return
+        if (preRollBuffer.size == preRollFrames) {
+            preRollBuffer.removeFirst()
+        }
+        preRollBuffer.addLast(frame.copyOf())
+    }
+
+    private fun drainPreRollIntoActive() {
+        while (preRollBuffer.isNotEmpty() && bufferedFrames < maxSpeechFrames - 1) {
+            appendFrame(preRollBuffer.removeFirst())
+        }
+        preRollBuffer.clear()
     }
 
     private fun appendFrame(frame: ShortArray) {
@@ -98,6 +130,7 @@ class EnergyVad(
 
     private fun resetState() {
         activeBuffer.clear()
+        preRollBuffer.clear()
         inSpeech = false
         bufferedFrames = 0
         speechFrames = 0
