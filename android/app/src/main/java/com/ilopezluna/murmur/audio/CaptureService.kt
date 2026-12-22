@@ -1,0 +1,159 @@
+package com.ilopezluna.murmur.audio
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.ilopezluna.murmur.MainActivity
+import java.io.File
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * User-togglable foreground service for always-on speech capture with local VAD.
+ */
+class CaptureService : Service() {
+    private val running = AtomicBoolean(false)
+    private var workerThread: Thread? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        ensureNotificationChannel()
+        startForeground(NOTIFICATION_ID, buildNotification())
+
+        if (running.compareAndSet(false, true)) {
+            isCapturing.set(true)
+            workerThread = Thread(::captureLoop, "murmur-vad-capture").apply { start() }
+        }
+
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        running.set(false)
+        isCapturing.set(false)
+        workerThread?.interrupt()
+        workerThread = null
+        super.onDestroy()
+    }
+
+    private fun captureLoop() {
+        val frameSamples = 480 // 30 ms at 16 kHz
+        val minBuffer = AudioRecord.getMinBufferSize(
+            WavWriter.SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        ).coerceAtLeast(frameSamples * 4)
+
+        val recorder = AudioRecord(
+            MediaRecorder.AudioSource.MIC,
+            WavWriter.SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            minBuffer,
+        )
+
+        val vad = EnergyVad()
+        val frame = ShortArray(frameSamples)
+        val clipsDir = pendingClipsDir(this).apply { mkdirs() }
+
+        try {
+            recorder.startRecording()
+            while (running.get() && !Thread.currentThread().isInterrupted) {
+                val read = recorder.read(frame, 0, frame.size)
+                if (read == frame.size) {
+                    vad.feedFrame(frame)?.let { clip -> saveClip(clipsDir, clip) }
+                }
+            }
+            vad.flush()?.let { clip -> saveClip(clipsDir, clip) }
+        } finally {
+            runCatching { recorder.stop() }
+            recorder.release()
+        }
+    }
+
+    private fun saveClip(clipsDir: File, samples: ShortArray) {
+        val timestamp = Instant.now().toString().replace(":", "-")
+        val file = File(clipsDir, "${timestamp}_${UUID.randomUUID()}.wav")
+        WavWriter.writePcm16(file, samples)
+    }
+
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Always-on capture",
+                NotificationManager.IMPORTANCE_LOW,
+            )
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, CaptureService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("murmur is listening")
+            .setContentText("Local VAD active — silence is discarded")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_media_pause, "Stop", stopIntent)
+            .setOngoing(true)
+            .build()
+    }
+
+    companion object {
+        const val ACTION_STOP = "com.ilopezluna.murmur.action.STOP_CAPTURE"
+        private const val CHANNEL_ID = "murmur_capture"
+        private const val NOTIFICATION_ID = 1001
+        val isCapturing = AtomicBoolean(false)
+
+        fun pendingClipsDir(context: Context): File = File(context.filesDir, "pending_clips")
+
+        fun start(context: Context) {
+            val intent = Intent(context, CaptureService::class.java)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, CaptureService::class.java))
+        }
+    }
+}
