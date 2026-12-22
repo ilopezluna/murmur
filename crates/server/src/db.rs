@@ -90,6 +90,9 @@ impl SqliteStore {
                 processed_at TEXT NOT NULL
             );
 
+            INSERT OR IGNORE INTO processed_clips (clip_id, processed_at)
+            SELECT id, recorded_at FROM audio_clips;
+
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
