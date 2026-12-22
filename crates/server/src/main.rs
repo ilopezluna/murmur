@@ -15,9 +15,24 @@ use tokio::sync::Semaphore;
 use crate::api::AppState;
 use crate::db::SqliteStore;
 use crate::pipeline::{
-    PipelineError, PipelineProcessor, SpeakerEmbedder, WhisperCliTranscriber, WholeClipVad,
-    parse_allowed_languages,
+    PipelineError, PipelineProcessor, SpeakerEmbedder, Transcriber, WhisperCliTranscriber,
+    WhisperServerTranscriber, WholeClipVad, parse_allowed_languages,
 };
+
+/// Selects between a persistent `whisper-server` HTTP daemon and per-clip `whisper-cli`.
+enum ServerTranscriber {
+    Cli(WhisperCliTranscriber),
+    Http(WhisperServerTranscriber),
+}
+
+impl Transcriber for ServerTranscriber {
+    fn transcribe(&self, pcm_16khz: &[f32]) -> Result<String, PipelineError> {
+        match self {
+            ServerTranscriber::Cli(cli) => cli.transcribe(pcm_16khz),
+            ServerTranscriber::Http(http) => http.transcribe(pcm_16khz),
+        }
+    }
+}
 
 /// Placeholder deterministic embedder until an ONNX Wespeaker model is configured.
 struct FallbackEmbedder;
@@ -56,6 +71,25 @@ async fn main() {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let whisper_server_url = std::env::var("MURMUR_WHISPER_SERVER_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let transcriber = match whisper_server_url {
+        Some(url) => ServerTranscriber::Http(
+            WhisperServerTranscriber::new(url)
+                .expect("invalid MURMUR_WHISPER_SERVER_URL")
+                .with_allowed_languages(allowed_languages)
+                .with_initial_prompt(initial_prompt),
+        ),
+        None => ServerTranscriber::Cli(
+            WhisperCliTranscriber::new(model_path)
+                .with_vad_model(vad_model_path)
+                .with_allowed_languages(allowed_languages)
+                .with_initial_prompt(initial_prompt),
+        ),
+    };
 
     let mut store = SqliteStore::open(data_dir.join("murmur.db")).expect("failed to open sqlite db");
     if let Err(err) = store.run_retention_cleanup(Utc::now()) {
@@ -68,10 +102,7 @@ async fn main() {
         registry: Mutex::new(registry),
         processor: Arc::new(PipelineProcessor::new(
             WholeClipVad::default(),
-            WhisperCliTranscriber::new(model_path)
-                .with_vad_model(vad_model_path)
-                .with_allowed_languages(allowed_languages)
-                .with_initial_prompt(initial_prompt),
+            transcriber,
             FallbackEmbedder,
         )),
         extraction_semaphore: Arc::new(Semaphore::new(1)),

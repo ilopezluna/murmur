@@ -1,12 +1,15 @@
 //! Audio decoding, VAD segmentation, transcription, and speaker embedding pipeline.
 
 use std::ffi::OsString;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use hound::{SampleFormat, WavReader};
 use murmur_core::speaker::{Embedding, SpeakerRegistry, TranscriptSegment};
+use serde::Deserialize;
 use thiserror::Error;
 
 use crate::db::{DbError, SqliteStore};
@@ -299,6 +302,169 @@ impl Transcriber for WhisperCliTranscriber {
         }
 
         Ok(stdout)
+    }
+}
+
+/// Normalizes a Whisper language name or ISO-639-1 code (e.g. `"catalan"` -> `"ca"`,
+/// `"spanish"` -> `"es"`, `"english"` -> `"en"`) so `whisper-server`'s `verbose_json`
+/// `language` field matches `MURMUR_WHISPER_LANGUAGES` codes.
+pub fn normalize_whisper_language(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "catalan" | "valencian" => "ca".to_string(),
+        "spanish" | "castilian" => "es".to_string(),
+        "english" => "en".to_string(),
+        "french" => "fr".to_string(),
+        "portuguese" => "pt".to_string(),
+        "italian" => "it".to_string(),
+        "german" => "de".to_string(),
+        "galician" => "gl".to_string(),
+        "occitan" => "oc".to_string(),
+        "basque" => "eu".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Encodes normalized `[-1.0, 1.0]` 16 kHz mono PCM samples into in-memory 16-bit WAV bytes.
+fn encode_wav_16khz_mono(pcm_16khz: &[f32]) -> Result<Vec<u8>, PipelineError> {
+    let mut cursor = Cursor::new(Vec::with_capacity(44 + pcm_16khz.len() * 2));
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: TARGET_SAMPLE_RATE,
+        bits_per_sample: 16,
+        sample_format: SampleFormat::Int,
+    };
+    {
+        let mut writer = hound::WavWriter::new(&mut cursor, spec)?;
+        for &sample in pcm_16khz {
+            let clamped = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+            writer.write_sample(clamped)?;
+        }
+        writer.finalize()?;
+    }
+    Ok(cursor.into_inner())
+}
+
+#[derive(Debug, Deserialize)]
+struct WhisperServerResponse {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    language: Option<String>,
+}
+
+/// Persistent `whisper-server` HTTP backend (`brew install whisper-cpp`) that keeps the model
+/// resident in RAM/Metal across clips for sub-second turn-by-turn transcription.
+#[derive(Debug, Clone)]
+pub struct WhisperServerTranscriber {
+    client: reqwest::blocking::Client,
+    endpoint: String,
+    pub allowed_languages: Vec<String>,
+    pub initial_prompt: Option<String>,
+}
+
+impl WhisperServerTranscriber {
+    pub fn new(server_url: impl AsRef<str>) -> Result<Self, PipelineError> {
+        let base = server_url.as_ref().trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err(PipelineError::Transcription(
+                "whisper-server URL must not be empty".to_string(),
+            ));
+        }
+        let endpoint = if base.ends_with("/inference") {
+            base.to_string()
+        } else {
+            format!("{base}/inference")
+        };
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|e| PipelineError::Transcription(e.to_string()))?;
+
+        Ok(Self {
+            client,
+            endpoint,
+            allowed_languages: DEFAULT_ALLOWED_LANGUAGES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            initial_prompt: None,
+        })
+    }
+
+    pub fn with_allowed_languages(mut self, languages: Vec<String>) -> Self {
+        self.allowed_languages = languages;
+        self
+    }
+
+    pub fn with_initial_prompt(mut self, prompt: Option<String>) -> Self {
+        self.initial_prompt = prompt.filter(|p| !p.trim().is_empty());
+        self
+    }
+
+    fn post_inference(
+        &self,
+        wav_bytes: &[u8],
+        language: &str,
+    ) -> Result<WhisperServerResponse, PipelineError> {
+        let file_part = reqwest::blocking::multipart::Part::bytes(wav_bytes.to_vec())
+            .file_name("clip.wav")
+            .mime_str("audio/wav")
+            .map_err(|e| PipelineError::Transcription(e.to_string()))?;
+
+        let mut form = reqwest::blocking::multipart::Form::new()
+            .part("file", file_part)
+            .text("response_format", "verbose_json")
+            .text("language", language.to_string());
+
+        if let Some(prompt) = &self.initial_prompt {
+            form = form.text("prompt", prompt.clone());
+        }
+
+        let response = self
+            .client
+            .post(&self.endpoint)
+            .multipart(form)
+            .send()
+            .map_err(|e| PipelineError::Transcription(format!("whisper-server request failed: {e}")))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().unwrap_or_default();
+            return Err(PipelineError::Transcription(format!(
+                "whisper-server returned {status}: {}",
+                body.trim()
+            )));
+        }
+
+        response
+            .json::<WhisperServerResponse>()
+            .map_err(|e| PipelineError::Transcription(format!("invalid whisper-server JSON: {e}")))
+    }
+}
+
+impl Transcriber for WhisperServerTranscriber {
+    fn transcribe(&self, pcm_16khz: &[f32]) -> Result<String, PipelineError> {
+        let wav_bytes = encode_wav_16khz_mono(pcm_16khz)?;
+
+        if let [only_lang] = self.allowed_languages.as_slice() {
+            let resp = self.post_inference(&wav_bytes, only_lang)?;
+            return Ok(resp.text.trim().to_string());
+        }
+
+        let resp = self.post_inference(&wav_bytes, "auto")?;
+
+        if let Some(primary) = self.allowed_languages.first()
+            && let Some(raw_lang) = resp.language.as_deref()
+        {
+            let detected = normalize_whisper_language(raw_lang);
+            if !detected.is_empty() && !self.allowed_languages.iter().any(|l| l == &detected) {
+                let fallback = self.post_inference(&wav_bytes, primary)?;
+                return Ok(fallback.text.trim().to_string());
+            }
+        }
+
+        Ok(resp.text.trim().to_string())
     }
 }
 
@@ -613,6 +779,106 @@ mod tests {
         let text = transcriber.transcribe(&vec![0.1_f32; 1600]).unwrap();
         assert_eq!(text, "Buenos dias");
         assert_eq!(std::fs::read_to_string(&calls_log).unwrap(), "auto\n");
+    }
+
+    #[test]
+    fn normalize_whisper_language_maps_full_names_and_codes() {
+        assert_eq!(normalize_whisper_language("Catalan"), "ca");
+        assert_eq!(normalize_whisper_language("spanish"), "es");
+        assert_eq!(normalize_whisper_language("ENGLISH"), "en");
+        assert_eq!(normalize_whisper_language("ca"), "ca");
+        assert_eq!(normalize_whisper_language("French"), "fr");
+    }
+
+    #[test]
+    fn whisper_server_transcriber_handles_accepted_and_drifted_languages() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_langs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen_langs.clone();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none()
+                        && let Some(header_end) =
+                            raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&raw[..header_end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(header_end + 4 + content_len);
+                    }
+                    if let Some(total) = expected_total
+                        && raw.len() >= total
+                    {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw);
+                let lang = req
+                    .split("name=\"language\"\r\n\r\n")
+                    .nth(1)
+                    .and_then(|s| s.split("\r\n").next())
+                    .unwrap_or("")
+                    .to_string();
+                let call_idx = {
+                    let mut guard = seen_clone.lock().unwrap();
+                    guard.push(lang.clone());
+                    guard.len()
+                };
+
+                // Call 1: auto -> drifts to French (triggers retry call 2 with "ca").
+                // Call 3: auto -> accepted "spanish" (no retry).
+                let body = match call_idx {
+                    1 => r#"{"text":"Bonjour mauvais","language":"french"}"#,
+                    2 => r#"{"text":"Bon dia en catala","language":"catalan"}"#,
+                    _ => r#"{"text":"Buenos dias","language":"spanish"}"#,
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let transcriber = WhisperServerTranscriber::new(format!("http://{addr}"))
+            .unwrap()
+            .with_allowed_languages(vec!["ca".into(), "es".into(), "en".into()]);
+
+        let first = transcriber.transcribe(&vec![0.1_f32; 1600]).unwrap();
+        assert_eq!(first, "Bon dia en catala");
+
+        let second = transcriber.transcribe(&vec![0.1_f32; 1600]).unwrap();
+        assert_eq!(second, "Buenos dias");
+
+        server.join().unwrap();
+        assert_eq!(
+            *seen_langs.lock().unwrap(),
+            vec!["auto", "ca", "auto"]
+        );
     }
 
     #[test]
