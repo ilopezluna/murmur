@@ -12,7 +12,7 @@ android {
         applicationId = "com.ilopezluna.murmur"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
+        versionCode = providers.gradleProperty("versionCode").map(String::toInt).getOrElse(1)
         versionName = "0.1.0"
     }
 
