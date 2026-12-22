@@ -2,6 +2,7 @@ package com.ilopezluna.murmur.network
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -19,6 +20,12 @@ data class TimelineEntry(
     val suggestedName: String?,
     val text: String,
     val recordedAt: String,
+)
+
+data class TimelinePage(
+    val entries: List<TimelineEntry>,
+    val page: Int,
+    val hasNextPage: Boolean,
 )
 
 data class RetentionSettings(
@@ -94,13 +101,15 @@ class MurmurApiClient(
         baseUrl: String,
         token: String,
         speakerFilter: String? = null,
+        limit: Int? = null,
+        offset: Int? = null,
     ): Result<List<TimelineEntry>> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val safeBase = normalizeSecureBaseUrl(baseUrl)
-                val suffix = if (speakerFilter.isNullOrBlank()) "" else "?speaker=${speakerFilter.trim()}"
+                val url = buildTimelineUrl(safeBase, speakerFilter, limit, offset)
                 val request = Request.Builder()
-                    .url("$safeBase/api/timeline$suffix")
+                    .url(url)
                     .header("Authorization", "Bearer ${token.trim()}")
                     .get()
                     .build()
@@ -122,6 +131,26 @@ class MurmurApiClient(
                 }
             }
         }
+
+    suspend fun fetchTimelinePage(
+        baseUrl: String,
+        token: String,
+        page: Int,
+        pageSize: Int = DEFAULT_PAGE_SIZE,
+        speakerFilter: String? = null,
+    ): Result<TimelinePage> {
+        val safePage = page.coerceAtLeast(0)
+        val safePageSize = pageSize.coerceAtLeast(1)
+        return fetchTimeline(
+            baseUrl = baseUrl,
+            token = token,
+            speakerFilter = speakerFilter,
+            limit = safePageSize + 1,
+            offset = safePage * safePageSize,
+        ).map { fetched ->
+            sliceTimelinePage(fetched, safePage, safePageSize)
+        }
+    }
 
     suspend fun labelSpeaker(baseUrl: String, token: String, clusterId: String, name: String): Result<Unit> =
         withContext(Dispatchers.IO) {
@@ -180,4 +209,37 @@ class MurmurApiClient(
                 }
             }
         }
+
+    companion object {
+        const val DEFAULT_PAGE_SIZE = 20
+
+        internal fun buildTimelineUrl(
+            baseUrl: String,
+            speakerFilter: String? = null,
+            limit: Int? = null,
+            offset: Int? = null,
+        ): String {
+            val builder = "$baseUrl/api/timeline".toHttpUrl().newBuilder()
+            if (!speakerFilter.isNullOrBlank()) {
+                builder.addQueryParameter("speaker", speakerFilter.trim())
+            }
+            if (limit != null) {
+                builder.addQueryParameter("limit", limit.toString())
+            }
+            if (offset != null && offset > 0) {
+                builder.addQueryParameter("offset", offset.toString())
+            }
+            return builder.build().toString()
+        }
+
+        internal fun sliceTimelinePage(
+            fetched: List<TimelineEntry>,
+            page: Int,
+            pageSize: Int,
+        ): TimelinePage = TimelinePage(
+            entries = fetched.take(pageSize),
+            page = page,
+            hasNextPage = fetched.size > pageSize,
+        )
+    }
 }

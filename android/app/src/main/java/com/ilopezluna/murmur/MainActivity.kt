@@ -71,11 +71,29 @@ private fun MurmurApp() {
     var capturing by remember { mutableStateOf(CaptureService.isCapturing.get()) }
     var retentionEnabled by remember { mutableStateOf(true) }
     var entries by remember { mutableStateOf<List<TimelineEntry>>(emptyList()) }
+    var currentPage by remember { mutableStateOf(0) }
+    var hasNextPage by remember { mutableStateOf(false) }
+    var loadingPage by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("Ready") }
     var labelingTarget by remember { mutableStateOf<TimelineEntry?>(null) }
 
     val syncEvents by CaptureService.syncEvents.collectAsState()
     val pendingCount by CaptureService.pendingClipCount.collectAsState()
+
+    fun loadPage(page: Int) {
+        if (apiToken.isBlank()) return
+        scope.launch {
+            loadingPage = true
+            api.fetchTimelinePage(serverUrl, apiToken, page = page)
+                .onSuccess { result ->
+                    entries = result.entries
+                    currentPage = result.page
+                    hasNextPage = result.hasNextPage
+                }
+                .onFailure { statusText = it.message ?: "Timeline fetch failed" }
+            loadingPage = false
+        }
+    }
 
     LaunchedEffect(Unit) {
         CaptureService.refreshPendingCount(CaptureService.pendingClipsDir(context))
@@ -94,16 +112,16 @@ private fun MurmurApp() {
 
     LaunchedEffect(Unit) {
         if (apiToken.isNotBlank()) {
-            api.fetchTimeline(serverUrl, apiToken).onSuccess { entries = it }
+            loadPage(0)
             api.fetchRetention(serverUrl, apiToken).onSuccess { retentionEnabled = it.enabled }
         }
     }
 
     LaunchedEffect(syncEvents) {
         if (syncEvents > 0 && apiToken.isNotBlank()) {
-            api.fetchTimeline(serverUrl, apiToken).onSuccess {
-                entries = it
-                statusText = "Live synced"
+            statusText = "Live synced"
+            if (currentPage == 0) {
+                loadPage(0)
             }
         }
     }
@@ -181,7 +199,7 @@ private fun MurmurApp() {
                             CaptureService.syncNow(context, api, serverUrl, apiToken)
                                 .onSuccess { count ->
                                     statusText = "Synced $count clip(s)"
-                                    api.fetchTimeline(serverUrl, apiToken).onSuccess { entries = it }
+                                    loadPage(0)
                                 }
                                 .onFailure { statusText = it.message ?: "Sync failed" }
                         }
@@ -213,7 +231,10 @@ private fun MurmurApp() {
             }
 
             Spacer(Modifier.height(8.dp))
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 items(entries, key = { it.id }) { entry ->
                     Card(
                         modifier = Modifier
@@ -233,6 +254,28 @@ private fun MurmurApp() {
                             Text(entry.recordedAt, style = MaterialTheme.typography.labelSmall)
                         }
                     }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                OutlinedButton(
+                    onClick = { loadPage(currentPage - 1) },
+                    enabled = !loadingPage && currentPage > 0,
+                ) {
+                    Text("Previous")
+                }
+                Text("Page ${currentPage + 1}", style = MaterialTheme.typography.bodyMedium)
+                OutlinedButton(
+                    onClick = { loadPage(currentPage + 1) },
+                    enabled = !loadingPage && hasNextPage,
+                ) {
+                    Text("Next")
                 }
             }
         }
@@ -260,7 +303,7 @@ private fun MurmurApp() {
                                 api.labelSpeaker(serverUrl, apiToken, target.clusterId, chosen)
                                     .onSuccess {
                                         labelingTarget = null
-                                        api.fetchTimeline(serverUrl, apiToken).onSuccess { entries = it }
+                                        loadPage(currentPage)
                                     }
                                     .onFailure { statusText = it.message ?: "Labeling failed" }
                             }
