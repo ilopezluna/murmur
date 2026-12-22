@@ -36,6 +36,11 @@ MURMUR_WHISPER_MODEL=./models/ggml-large-v3-turbo.bin \
   cargo run -p murmur-server
 ```
 
+Optional:
+- `MURMUR_WHISPER_LANGUAGES=ca,es,en` (default): restricts auto-detected languages to this allow-list (re-transcribing with the first/primary language if `-l auto` drifts outside it). Set a single code (e.g. `ca`) to force that language directly.
+- `MURMUR_WHISPER_PROMPT`: optional initial vocabulary/orthography prompt passed to `whisper-cli --prompt`.
+- `MURMUR_VAD_MODEL=./models/ggml-silero-v6.2.0.bin`: enables `whisper-cli`'s built-in Silero VAD (`--vad`).
+
 The server listens on `0.0.0.0:8787`. Expose it over HTTPS (for example, `tailscale serve 8787`) so the bearer token is never sent in cleartext.
 
 ### 2. Android Client
