@@ -1,6 +1,7 @@
 //! Authoritative HTTP server for `murmur`.
 
 pub mod db;
+pub mod pipeline;
 
 use axum::{Json, Router, routing::get};
 use murmur_core::retention::DEFAULT_RETENTION_DAYS;
