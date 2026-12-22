@@ -51,31 +51,39 @@ class MurmurApiClient(
         return trimmed
     }
 
-    suspend fun syncPendingClips(baseUrl: String, token: String, clipsDir: File): Result<Int> =
+    suspend fun uploadClip(baseUrl: String, token: String, file: File): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val safeBase = normalizeSecureBaseUrl(baseUrl)
+                val clipId = file.nameWithoutExtension
+                val request = Request.Builder()
+                    .url("$safeBase/api/clips")
+                    .header("Authorization", "Bearer ${token.trim()}")
+                    .header("x-clip-id", clipId)
+                    .post(file.asRequestBody(wavMediaType))
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    if (response.code == 409) {
+                        // Clip was already ingested on the server; safe to delete locally.
+                    } else {
+                        check(response.isSuccessful) { "upload failed (${response.code})" }
+                    }
+                }
+                file.delete()
+                Unit
+            }
+        }
+
+    suspend fun syncPendingClips(baseUrl: String, token: String, clipsDir: File): Result<Int> =
+        withContext(Dispatchers.IO) {
+            runCatching {
                 val files = clipsDir.listFiles { f -> f.extension == "wav" }
                     ?.sortedBy { it.name }
                     ?: emptyList()
                 var uploaded = 0
                 for (file in files) {
-                    val clipId = file.nameWithoutExtension
-                    val request = Request.Builder()
-                        .url("$safeBase/api/clips")
-                        .header("Authorization", "Bearer ${token.trim()}")
-                        .header("x-clip-id", clipId)
-                        .post(file.asRequestBody(wavMediaType))
-                        .build()
-
-                    client.newCall(request).execute().use { response ->
-                        if (response.code == 409) {
-                            // Clip was already ingested on the server; safe to delete locally.
-                        } else {
-                            check(response.isSuccessful) { "upload failed (${response.code})" }
-                        }
-                    }
-                    file.delete()
+                    uploadClip(baseUrl, token, file).getOrThrow()
                     uploaded += 1
                 }
                 uploaded

@@ -31,6 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,8 +74,12 @@ private fun MurmurApp() {
     var statusText by remember { mutableStateOf("Ready") }
     var labelingTarget by remember { mutableStateOf<TimelineEntry?>(null) }
 
-    val pendingCount = CaptureService.pendingClipsDir(context)
-        .listFiles { f -> f.extension == "wav" }?.size ?: 0
+    val syncEvents by CaptureService.syncEvents.collectAsState()
+    val pendingCount by CaptureService.pendingClipCount.collectAsState()
+
+    LaunchedEffect(Unit) {
+        CaptureService.refreshPendingCount(CaptureService.pendingClipsDir(context))
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -91,6 +96,15 @@ private fun MurmurApp() {
         if (apiToken.isNotBlank()) {
             api.fetchTimeline(serverUrl, apiToken).onSuccess { entries = it }
             api.fetchRetention(serverUrl, apiToken).onSuccess { retentionEnabled = it.enabled }
+        }
+    }
+
+    LaunchedEffect(syncEvents) {
+        if (syncEvents > 0 && apiToken.isNotBlank()) {
+            api.fetchTimeline(serverUrl, apiToken).onSuccess {
+                entries = it
+                statusText = "Live synced"
+            }
         }
     }
 
@@ -166,6 +180,7 @@ private fun MurmurApp() {
                             statusText = "Syncing..."
                             api.syncPendingClips(serverUrl, apiToken, CaptureService.pendingClipsDir(context))
                                 .onSuccess { count ->
+                                    CaptureService.refreshPendingCount(CaptureService.pendingClipsDir(context))
                                     statusText = "Synced $count clip(s)"
                                     api.fetchTimeline(serverUrl, apiToken).onSuccess { entries = it }
                                 }

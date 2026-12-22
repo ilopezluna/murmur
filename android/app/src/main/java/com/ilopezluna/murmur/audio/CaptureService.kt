@@ -17,14 +17,23 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.ilopezluna.murmur.MainActivity
+import com.ilopezluna.murmur.network.MurmurApiClient
 import com.konovalov.vad.silero.VadSilero
 import com.konovalov.vad.silero.config.FrameSize
 import com.konovalov.vad.silero.config.Mode
 import com.konovalov.vad.silero.config.SampleRate
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import java.io.File
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * User-togglable foreground service for always-on speech capture with local VAD.
@@ -32,6 +41,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 class CaptureService : Service() {
     private val running = AtomicBoolean(false)
     private var workerThread: Thread? = null
+    private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val apiClient = MurmurApiClient()
+    private val syncInProgress = AtomicBoolean(false)
+    private val syncRequestedAgain = AtomicBoolean(false)
+    private val consecutiveSyncFailures = AtomicInteger(0)
+    private val nextSyncAllowedAtMs = AtomicLong(0L)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -53,6 +68,7 @@ class CaptureService : Service() {
 
         if (running.compareAndSet(false, true)) {
             isCapturing.set(true)
+            refreshPendingCount(pendingClipsDir(this))
             workerThread = Thread(::captureLoop, "murmur-vad-capture").apply { start() }
         }
 
@@ -64,6 +80,7 @@ class CaptureService : Service() {
         isCapturing.set(false)
         workerThread?.interrupt()
         workerThread = null
+        syncScope.cancel()
         super.onDestroy()
     }
 
@@ -116,6 +133,55 @@ class CaptureService : Service() {
         val timestamp = Instant.now().toString().replace(":", "-")
         val file = File(clipsDir, "${timestamp}_${UUID.randomUUID()}.wav")
         WavWriter.writePcm16(file, samples)
+        refreshPendingCount(clipsDir)
+        triggerAutoSync(clipsDir)
+    }
+
+    private fun triggerAutoSync(clipsDir: File) {
+        val now = System.currentTimeMillis()
+        if (now < nextSyncAllowedAtMs.get()) return
+
+        if (!syncInProgress.compareAndSet(false, true)) {
+            syncRequestedAgain.set(true)
+            return
+        }
+
+        syncScope.launch {
+            try {
+                do {
+                    syncRequestedAgain.set(false)
+                    val prefs = getSharedPreferences("murmur_prefs", 0)
+                    val serverUrl = prefs.getString("server_url", "")?.trim().orEmpty()
+                    val apiToken = prefs.getString("api_token", "")?.trim().orEmpty()
+                    if (serverUrl.isEmpty() || apiToken.isEmpty()) break
+
+                    val files = clipsDir.listFiles { f -> f.isFile && f.extension == "wav" }
+                        ?.sortedBy { it.name }
+                        ?: emptyList()
+                    var failed = false
+                    for (file in files) {
+                        val result = apiClient.uploadClip(serverUrl, apiToken, file)
+                        if (result.isSuccess) {
+                            consecutiveSyncFailures.set(0)
+                            nextSyncAllowedAtMs.set(0L)
+                            refreshPendingCount(clipsDir)
+                            syncEvents.value = syncEvents.value + 1
+                        } else {
+                            val failures = consecutiveSyncFailures.incrementAndGet()
+                            nextSyncAllowedAtMs.set(
+                                System.currentTimeMillis() + computeBackoffMs(failures),
+                            )
+                            failed = true
+                            break
+                        }
+                    }
+                    if (failed) break
+                } while (syncRequestedAgain.get())
+            } finally {
+                syncInProgress.set(false)
+                refreshPendingCount(clipsDir)
+            }
+        }
     }
 
     private fun ensureNotificationChannel() {
@@ -159,8 +225,22 @@ class CaptureService : Service() {
         private const val CHANNEL_ID = "murmur_capture"
         private const val NOTIFICATION_ID = 1001
         val isCapturing = AtomicBoolean(false)
+        val syncEvents = MutableStateFlow(0)
+        val pendingClipCount = MutableStateFlow(0)
 
         fun pendingClipsDir(context: Context): File = File(context.filesDir, "pending_clips")
+
+        internal fun refreshPendingCount(clipsDir: File) {
+            val count = clipsDir.listFiles { f -> f.isFile && f.extension == "wav" }?.size ?: 0
+            pendingClipCount.value = count
+        }
+
+        /** Exponential backoff (5 s -> 10 s -> 20 s -> 40 s -> 60 s cap) when server is unreachable. */
+        internal fun computeBackoffMs(consecutiveFailures: Int): Long {
+            if (consecutiveFailures <= 0) return 0L
+            val shift = (consecutiveFailures - 1).coerceAtMost(4)
+            return (5_000L shl shift).coerceAtMost(60_000L)
+        }
 
         /**
          * Drops oldest `.wav` clips (sorted by ISO-8601 timestamp filename) so the
