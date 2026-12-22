@@ -178,10 +178,11 @@ impl WhisperCliTranscriber {
 
 impl Transcriber for WhisperCliTranscriber {
     fn transcribe(&self, pcm_16khz: &[f32]) -> Result<String, PipelineError> {
-        let temp_path = std::env::temp_dir().join(format!(
-            "murmur-whisper-{}.wav",
-            Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        ));
+        let temp_file = tempfile::Builder::new()
+            .prefix("murmur-whisper-")
+            .suffix(".wav")
+            .tempfile()?;
+        let temp_path = temp_file.path().to_path_buf();
 
         let spec = hound::WavSpec {
             channels: 1,
@@ -206,11 +207,9 @@ impl Transcriber for WhisperCliTranscriber {
             .arg("-nt")
             .arg("-f")
             .arg(&temp_path)
-            .output();
+            .output()
+            .map_err(|e| PipelineError::Transcription(e.to_string()))?;
 
-        let _ = std::fs::remove_file(&temp_path);
-
-        let output = output.map_err(|e| PipelineError::Transcription(e.to_string()))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(PipelineError::Transcription(stderr.trim().to_string()));
