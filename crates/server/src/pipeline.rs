@@ -123,12 +123,58 @@ impl VoiceActivityDetector for WholeClipVad {
     }
 }
 
+/// Default language allow-list for restricted Whisper auto-detection (primary language first).
+pub const DEFAULT_ALLOWED_LANGUAGES: &[&str] = &["ca", "es", "en"];
+
+/// Parses a comma-separated list of ISO-639-1 language codes, falling back to `["ca", "es", "en"]`.
+pub fn parse_allowed_languages(raw: &str) -> Vec<String> {
+    let mut langs = Vec::new();
+    for part in raw.split(',') {
+        let code = part.trim().to_ascii_lowercase();
+        if !code.is_empty() && !langs.contains(&code) {
+            langs.push(code);
+        }
+    }
+    if langs.is_empty() {
+        DEFAULT_ALLOWED_LANGUAGES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    } else {
+        langs
+    }
+}
+
+/// Extracts the ISO language code reported by `whisper-cli` on stderr
+/// (e.g. `whisper_full_with_state: auto-detected language: ca (p = 0.91)`).
+pub fn parse_detected_language(stderr: &str) -> Option<String> {
+    const MARKER: &str = "auto-detected language:";
+    for line in stderr.lines() {
+        if let Some(idx) = line.find(MARKER) {
+            let rest = line[idx + MARKER.len()..].trim();
+            let code = rest
+                .split(|c: char| c.is_whitespace() || c == '(')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if !code.is_empty() {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
 /// Local `whisper.cpp` CLI transcriber (`brew install whisper-cpp`) with Metal support on macOS.
 #[derive(Debug, Clone)]
 pub struct WhisperCliTranscriber {
     pub binary: PathBuf,
     pub model_path: PathBuf,
     pub vad_model_path: Option<PathBuf>,
+    pub allowed_languages: Vec<String>,
+    pub initial_prompt: Option<String>,
+    pub beam_size: u32,
 }
 
 impl WhisperCliTranscriber {
@@ -137,6 +183,12 @@ impl WhisperCliTranscriber {
             binary: PathBuf::from("whisper-cli"),
             model_path: model_path.into(),
             vad_model_path: None,
+            allowed_languages: DEFAULT_ALLOWED_LANGUAGES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            initial_prompt: None,
+            beam_size: 5,
         }
     }
 
@@ -145,15 +197,32 @@ impl WhisperCliTranscriber {
         self
     }
 
-    pub(crate) fn build_args(&self, wav_path: &Path) -> Vec<OsString> {
+    pub fn with_allowed_languages(mut self, languages: Vec<String>) -> Self {
+        self.allowed_languages = languages;
+        self
+    }
+
+    pub fn with_initial_prompt(mut self, prompt: Option<String>) -> Self {
+        self.initial_prompt = prompt.filter(|p| !p.trim().is_empty());
+        self
+    }
+
+    pub(crate) fn build_args(&self, wav_path: &Path, language: &str) -> Vec<OsString> {
         let mut args: Vec<OsString> = vec![
             "-m".into(),
             self.model_path.as_os_str().to_os_string(),
             "-l".into(),
-            "auto".into(),
+            language.into(),
+            "-bs".into(),
+            self.beam_size.to_string().into(),
             "-nt".into(),
             "--suppress-nst".into(),
         ];
+
+        if let Some(prompt) = &self.initial_prompt {
+            args.push("--prompt".into());
+            args.push(prompt.into());
+        }
 
         if let Some(vad_model) = &self.vad_model_path {
             args.extend([
@@ -170,6 +239,21 @@ impl WhisperCliTranscriber {
         args.push("-f".into());
         args.push(wav_path.as_os_str().to_os_string());
         args
+    }
+
+    fn run_whisper(&self, wav_path: &Path, language: &str) -> Result<(String, String), PipelineError> {
+        let output = Command::new(&self.binary)
+            .args(self.build_args(wav_path, language))
+            .output()
+            .map_err(|e| PipelineError::Transcription(e.to_string()))?;
+
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !output.status.success() {
+            return Err(PipelineError::Transcription(stderr.trim().to_string()));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok((stdout, stderr))
     }
 }
 
@@ -196,17 +280,25 @@ impl Transcriber for WhisperCliTranscriber {
             writer.finalize()?;
         }
 
-        let output = Command::new(&self.binary)
-            .args(self.build_args(&temp_path))
-            .output()
-            .map_err(|e| PipelineError::Transcription(e.to_string()))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(PipelineError::Transcription(stderr.trim().to_string()));
+        // Single configured language: force it directly with zero detection overhead.
+        if let [only_lang] = self.allowed_languages.as_slice() {
+            let (stdout, _) = self.run_whisper(&temp_path, only_lang)?;
+            return Ok(stdout);
         }
 
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        let (stdout, stderr) = self.run_whisper(&temp_path, "auto")?;
+
+        // If auto-detection drifted outside the allowed subset (e.g. French/Portuguese/Welsh
+        // instead of Catalan/Spanish/English), re-transcribe with the primary allowed language.
+        if let Some(primary) = self.allowed_languages.first()
+            && let Some(detected) = parse_detected_language(&stderr)
+            && !self.allowed_languages.iter().any(|l| l == &detected)
+        {
+            let (fallback_stdout, _) = self.run_whisper(&temp_path, primary)?;
+            return Ok(fallback_stdout);
+        }
+
+        Ok(stdout)
     }
 }
 
@@ -370,7 +462,7 @@ mod tests {
         let wav = Path::new("/tmp/clip.wav");
         let base = WhisperCliTranscriber::new("models/ggml-large-v3-turbo.bin");
         let args: Vec<String> = base
-            .build_args(wav)
+            .build_args(wav, "auto")
             .into_iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
@@ -381,6 +473,8 @@ mod tests {
                 "models/ggml-large-v3-turbo.bin",
                 "-l",
                 "auto",
+                "-bs",
+                "5",
                 "-nt",
                 "--suppress-nst",
                 "-f",
@@ -388,9 +482,11 @@ mod tests {
             ]
         );
 
-        let with_vad = base.with_vad_model(Some(PathBuf::from("models/ggml-silero-v6.2.0.bin")));
+        let with_vad = base
+            .with_vad_model(Some(PathBuf::from("models/ggml-silero-v6.2.0.bin")))
+            .with_initial_prompt(Some("Això és català.".to_string()));
         let vad_args: Vec<String> = with_vad
-            .build_args(wav)
+            .build_args(wav, "ca")
             .into_iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
@@ -400,9 +496,13 @@ mod tests {
                 "-m",
                 "models/ggml-large-v3-turbo.bin",
                 "-l",
-                "auto",
+                "ca",
+                "-bs",
+                "5",
                 "-nt",
                 "--suppress-nst",
+                "--prompt",
+                "Això és català.",
                 "--vad",
                 "-vm",
                 "models/ggml-silero-v6.2.0.bin",
@@ -414,6 +514,105 @@ mod tests {
                 "/tmp/clip.wav",
             ]
         );
+    }
+
+    #[test]
+    fn parse_allowed_languages_normalizes_and_defaults_to_ca_es_en() {
+        assert_eq!(
+            parse_allowed_languages(" CA , es, en, ca "),
+            vec!["ca", "es", "en"]
+        );
+        assert_eq!(parse_allowed_languages("  ,  "), vec!["ca", "es", "en"]);
+        assert_eq!(parse_allowed_languages("ca"), vec!["ca"]);
+    }
+
+    #[test]
+    fn parse_detected_language_extracts_code_from_whisper_stderr() {
+        let stderr = "whisper_full_with_state: auto-detected language: ca (p = 0.912345)\n";
+        assert_eq!(parse_detected_language(stderr).as_deref(), Some("ca"));
+        assert_eq!(parse_detected_language("no language info here"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whisper_cli_retries_with_primary_language_when_auto_drifts_outside_allowlist() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("fake-whisper-cli");
+        std::fs::write(
+            &fake_bin,
+            "#!/bin/sh\nlang=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-l\" ]; then shift; lang=\"$1\"; fi\n  shift\ndone\nif [ \"$lang\" = \"auto\" ]; then\n  echo \"whisper_full_with_state: auto-detected language: fr (p = 0.52)\" >&2\n  echo \"Bonjour mauvais\"\nelse\n  echo \"Bon dia en $lang\"\nfi\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bin, perms).unwrap();
+
+        let mut transcriber = WhisperCliTranscriber::new("dummy.bin")
+            .with_allowed_languages(vec!["ca".into(), "es".into(), "en".into()]);
+        transcriber.binary = fake_bin;
+
+        let text = transcriber.transcribe(&vec![0.1_f32; 1600]).unwrap();
+        assert_eq!(text, "Bon dia en ca");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whisper_cli_forces_single_language_without_auto_detect() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("fake-whisper-single");
+        let calls_log = dir.path().join("calls.log");
+        std::fs::write(
+            &fake_bin,
+            format!(
+                "#!/bin/sh\nlang=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-l\" ]; then shift; lang=\"$1\"; fi\n  shift\ndone\necho \"$lang\" >> \"{}\"\nif [ \"$lang\" != \"ca\" ]; then\n  echo \"unexpected language $lang\" >&2\n  exit 1\nfi\necho \"Bon dia\"\n",
+                calls_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bin, perms).unwrap();
+
+        let mut transcriber =
+            WhisperCliTranscriber::new("dummy.bin").with_allowed_languages(vec!["ca".into()]);
+        transcriber.binary = fake_bin;
+
+        let text = transcriber.transcribe(&vec![0.1_f32; 1600]).unwrap();
+        assert_eq!(text, "Bon dia");
+        assert_eq!(std::fs::read_to_string(&calls_log).unwrap(), "ca\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whisper_cli_returns_first_result_without_retry_when_detected_language_is_allowed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("fake-whisper-accepted");
+        let calls_log = dir.path().join("calls.log");
+        std::fs::write(
+            &fake_bin,
+            format!(
+                "#!/bin/sh\nlang=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-l\" ]; then shift; lang=\"$1\"; fi\n  shift\ndone\necho \"$lang\" >> \"{}\"\nif [ \"$lang\" != \"auto\" ]; then\n  echo \"unexpected retry with $lang\" >&2\n  exit 1\nfi\necho \"whisper_full_with_state: auto-detected language: es (p = 0.94)\" >&2\necho \"Buenos dias\"\n",
+                calls_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bin, perms).unwrap();
+
+        let mut transcriber = WhisperCliTranscriber::new("dummy.bin")
+            .with_allowed_languages(vec!["ca".into(), "es".into(), "en".into()]);
+        transcriber.binary = fake_bin;
+
+        let text = transcriber.transcribe(&vec![0.1_f32; 1600]).unwrap();
+        assert_eq!(text, "Buenos dias");
+        assert_eq!(std::fs::read_to_string(&calls_log).unwrap(), "auto\n");
     }
 
     #[test]
