@@ -82,12 +82,13 @@ impl SpeakerRegistry {
         }
     }
 
-    /// Assigns an incoming speech segment to an existing cluster or creates a new `Unknown #N` cluster.
-    pub fn ingest_segment(
-        &mut self,
+    /// Computes the cluster update and next segment without mutating `self`, allowing callers
+    /// to commit external persistence (e.g. SQLite) before applying the change in memory.
+    pub fn plan_ingest(
+        &self,
         text: impl Into<String>,
         embedding: Embedding,
-    ) -> Result<&TranscriptSegment, SpeakerError> {
+    ) -> Result<(SpeakerCluster, TranscriptSegment, bool), SpeakerError> {
         if embedding.is_empty() {
             return Err(SpeakerError::EmptyEmbedding);
         }
@@ -99,31 +100,80 @@ impl SpeakerRegistry {
             .map(|(idx, cluster)| (idx, cosine_similarity(&cluster.centroid, &embedding)))
             .max_by(|a, b| a.1.total_cmp(&b.1));
 
-        let (cluster_id, suggested_name) = match best {
+        let (cluster, suggested_name, is_new) = match best {
             Some((idx, score)) if score >= self.match_threshold => {
-                self.clusters[idx].add_sample(&embedding);
-                (self.clusters[idx].id.clone(), None)
+                let mut updated = self.clusters[idx].clone();
+                updated.add_sample(&embedding);
+                (updated, None, false)
             }
             Some((idx, score)) if score >= self.suggestion_threshold => {
                 let suggestion = self.clusters[idx].display_name.clone();
-                let id = self.create_unknown_cluster(embedding);
-                (id, suggestion)
+                let created = SpeakerCluster {
+                    id: format!("Unknown #{}", self.next_unknown_index),
+                    display_name: None,
+                    centroid: embedding,
+                    sample_count: 1,
+                };
+                (created, suggestion, true)
             }
             _ => {
-                let id = self.create_unknown_cluster(embedding);
-                (id, None)
+                let created = SpeakerCluster {
+                    id: format!("Unknown #{}", self.next_unknown_index),
+                    display_name: None,
+                    centroid: embedding,
+                    sample_count: 1,
+                };
+                (created, None, true)
             }
         };
 
-        let id = self.segments.len() + 1;
-        self.segments.push(TranscriptSegment {
-            id,
+        let segment = TranscriptSegment {
+            id: self.segments.len() + 1,
             text: text.into(),
-            cluster_id,
+            cluster_id: cluster.id.clone(),
             suggested_name,
-        });
+        };
 
+        Ok((cluster, segment, is_new))
+    }
+
+    /// Applies a previously planned ingest after external persistence has succeeded.
+    pub fn commit_ingest(
+        &mut self,
+        cluster: SpeakerCluster,
+        segment: TranscriptSegment,
+        is_new_cluster: bool,
+    ) {
+        if is_new_cluster {
+            self.next_unknown_index += 1;
+            self.clusters.push(cluster);
+        } else if let Some(existing) = self.clusters.iter_mut().find(|c| c.id == cluster.id) {
+            *existing = cluster;
+        }
+        self.segments.push(segment);
+    }
+
+    /// Assigns an incoming speech segment to an existing cluster or creates a new `Unknown #N` cluster.
+    pub fn ingest_segment(
+        &mut self,
+        text: impl Into<String>,
+        embedding: Embedding,
+    ) -> Result<&TranscriptSegment, SpeakerError> {
+        let (cluster, segment, is_new) = self.plan_ingest(text, embedding)?;
+        self.commit_ingest(cluster, segment, is_new);
         Ok(self.segments.last().expect("segment just pushed"))
+    }
+
+    /// Validates a speaker label and ensures the target cluster exists without mutating `self`.
+    pub fn validate_label(&self, cluster_id: &str, name: &str) -> Result<String, SpeakerError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(SpeakerError::BlankLabel);
+        }
+        if !self.clusters.iter().any(|c| c.id == cluster_id) {
+            return Err(SpeakerError::ClusterNotFound(cluster_id.to_string()));
+        }
+        Ok(trimmed.to_string())
     }
 
     /// Labels an existing cluster (e.g., `Unknown #1` -> `Daniela`), retroactively updating
@@ -134,18 +184,13 @@ impl SpeakerRegistry {
         name: impl Into<String>,
     ) -> Result<(), SpeakerError> {
         let name = name.into();
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return Err(SpeakerError::BlankLabel);
-        }
-
+        let trimmed = self.validate_label(cluster_id, &name)?;
         let cluster = self
             .clusters
             .iter_mut()
             .find(|c| c.id == cluster_id)
-            .ok_or_else(|| SpeakerError::ClusterNotFound(cluster_id.to_string()))?;
-
-        cluster.display_name = Some(trimmed.to_string());
+            .expect("validated above");
+        cluster.display_name = Some(trimmed);
         Ok(())
     }
 
@@ -156,16 +201,36 @@ impl SpeakerRegistry {
         Some((cluster.label(), seg.suggested_name.as_deref()))
     }
 
-    fn create_unknown_cluster(&mut self, embedding: Embedding) -> String {
-        let id = format!("Unknown #{}", self.next_unknown_index);
-        self.next_unknown_index += 1;
-        self.clusters.push(SpeakerCluster {
-            id: id.clone(),
-            display_name: None,
-            centroid: embedding,
-            sample_count: 1,
-        });
-        id
+    /// Reconstructs a registry from persisted clusters and segments.
+    pub fn from_state(
+        clusters: Vec<SpeakerCluster>,
+        segments: Vec<TranscriptSegment>,
+        match_threshold: f32,
+        suggestion_threshold: f32,
+    ) -> Self {
+        let max_unknown = clusters
+            .iter()
+            .filter_map(|c| c.id.strip_prefix("Unknown #")?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0);
+
+        Self {
+            match_threshold,
+            suggestion_threshold,
+            next_unknown_index: max_unknown + 1,
+            clusters,
+            segments,
+        }
+    }
+
+    /// Returns all known and unknown speaker clusters.
+    pub fn clusters(&self) -> &[SpeakerCluster] {
+        &self.clusters
+    }
+
+    /// Returns all ingested transcript segments in insertion order.
+    pub fn segments(&self) -> &[TranscriptSegment] {
+        &self.segments
     }
 }
 
