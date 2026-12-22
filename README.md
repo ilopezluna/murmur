@@ -19,3 +19,26 @@ Always-on Android voice capture with local Mac transcription and speaker identif
 - **BDD specs with `cucumber-rs`** for core behavior.
 - **TDD (red/green/refactor)**.
 - **GitHub Issues** as the single issue tracker.
+
+## Running the Pilot
+
+### 1. Mac Server
+
+```sh
+brew install whisper-cpp
+mkdir -p models
+curl -L -o models/ggml-large-v3-turbo.bin \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
+
+MURMUR_DATA_DIR=./data MURMUR_WHISPER_MODEL=./models/ggml-large-v3-turbo.bin \
+  cargo run -p murmur-server
+```
+
+The server listens on `0.0.0.0:8787`.
+
+### 2. Android Client
+
+1. Open `android/` in Android Studio (or build with Gradle).
+2. Install on your Android device and grant Microphone + Notification permissions.
+3. Set **Mac server URL** to `http://<your-mac-lan-or-tailscale-ip>:8787`.
+4. Tap **Start listening** to capture speech in the background (stop anytime from the app or notification), then **Sync** to transcribe and label speakers.
