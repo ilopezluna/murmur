@@ -46,4 +46,18 @@ class TimelinePaginationTest {
         assertEquals(listOf(3, 2), withMore.entries.map { it.id })
         assertTrue(withMore.hasNextPage)
     }
+
+    @Test
+    fun pageQueryParamsClampsPageSizeBelowServerCap() {
+        val clamped = MurmurApiClient.pageQueryParams(page = 2, pageSize = 200)
+        assertEquals(199, clamped.pageSize)
+        assertEquals(200, clamped.limit)
+        assertEquals(398, clamped.offset)
+
+        val min = MurmurApiClient.pageQueryParams(page = -1, pageSize = 0)
+        assertEquals(0, min.page)
+        assertEquals(1, min.pageSize)
+        assertEquals(2, min.limit)
+        assertEquals(0, min.offset)
+    }
 }

@@ -139,14 +139,13 @@ class MurmurApiClient(
         pageSize: Int = DEFAULT_PAGE_SIZE,
         speakerFilter: String? = null,
     ): Result<TimelinePage> {
-        val safePage = page.coerceAtLeast(0)
-        val safePageSize = pageSize.coerceAtLeast(1)
+        val (safePage, safePageSize, limit, offset) = pageQueryParams(page, pageSize)
         return fetchTimeline(
             baseUrl = baseUrl,
             token = token,
             speakerFilter = speakerFilter,
-            limit = safePageSize + 1,
-            offset = safePage * safePageSize,
+            limit = limit,
+            offset = offset,
         ).map { fetched ->
             sliceTimelinePage(fetched, safePage, safePageSize)
         }
@@ -212,6 +211,26 @@ class MurmurApiClient(
 
     companion object {
         const val DEFAULT_PAGE_SIZE = 20
+        // Server caps GET /api/timeline at 200; requesting pageSize + 1 needs pageSize <= 199.
+        const val MAX_PAGE_SIZE = 199
+
+        internal data class PageQueryParams(
+            val page: Int,
+            val pageSize: Int,
+            val limit: Int,
+            val offset: Int,
+        )
+
+        internal fun pageQueryParams(page: Int, pageSize: Int): PageQueryParams {
+            val safePage = page.coerceAtLeast(0)
+            val safePageSize = pageSize.coerceIn(1, MAX_PAGE_SIZE)
+            return PageQueryParams(
+                page = safePage,
+                pageSize = safePageSize,
+                limit = safePageSize + 1,
+                offset = safePage * safePageSize,
+            )
+        }
 
         internal fun buildTimelineUrl(
             baseUrl: String,

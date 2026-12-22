@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -74,24 +75,39 @@ private fun MurmurApp() {
     var currentPage by remember { mutableStateOf(0) }
     var hasNextPage by remember { mutableStateOf(false) }
     var loadingPage by remember { mutableStateOf(false) }
+    var latestLoadId by remember { mutableStateOf(0) }
+    val listState = rememberLazyListState()
     var statusText by remember { mutableStateOf("Ready") }
     var labelingTarget by remember { mutableStateOf<TimelineEntry?>(null) }
 
     val syncEvents by CaptureService.syncEvents.collectAsState()
     val pendingCount by CaptureService.pendingClipCount.collectAsState()
 
-    fun loadPage(page: Int) {
+    fun loadPage(page: Int, resetScroll: Boolean = false) {
         if (apiToken.isBlank()) return
+        val requestId = ++latestLoadId
         scope.launch {
             loadingPage = true
             api.fetchTimelinePage(serverUrl, apiToken, page = page)
                 .onSuccess { result ->
-                    entries = result.entries
-                    currentPage = result.page
-                    hasNextPage = result.hasNextPage
+                    if (requestId == latestLoadId) {
+                        val pageChanged = result.page != currentPage
+                        entries = result.entries
+                        currentPage = result.page
+                        hasNextPage = result.hasNextPage
+                        if (pageChanged || resetScroll) {
+                            listState.scrollToItem(0)
+                        }
+                    }
                 }
-                .onFailure { statusText = it.message ?: "Timeline fetch failed" }
-            loadingPage = false
+                .onFailure {
+                    if (requestId == latestLoadId) {
+                        statusText = it.message ?: "Timeline fetch failed"
+                    }
+                }
+            if (requestId == latestLoadId) {
+                loadingPage = false
+            }
         }
     }
 
@@ -199,7 +215,7 @@ private fun MurmurApp() {
                             CaptureService.syncNow(context, api, serverUrl, apiToken)
                                 .onSuccess { count ->
                                     statusText = "Synced $count clip(s)"
-                                    loadPage(0)
+                                    loadPage(0, resetScroll = true)
                                 }
                                 .onFailure { statusText = it.message ?: "Sync failed" }
                         }
@@ -232,6 +248,7 @@ private fun MurmurApp() {
 
             Spacer(Modifier.height(8.dp))
             LazyColumn(
+                state = listState,
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
