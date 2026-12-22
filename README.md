@@ -30,15 +30,17 @@ mkdir -p models
 curl -L -o models/ggml-large-v3-turbo.bin \
   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
 
-MURMUR_DATA_DIR=./data MURMUR_WHISPER_MODEL=./models/ggml-large-v3-turbo.bin \
+MURMUR_API_TOKEN=change-me-secret \
+MURMUR_DATA_DIR=./data \
+MURMUR_WHISPER_MODEL=./models/ggml-large-v3-turbo.bin \
   cargo run -p murmur-server
 ```
 
-The server listens on `0.0.0.0:8787`.
+The server listens on `0.0.0.0:8787`. Expose it over HTTPS (for example, `tailscale serve 8787`) so the bearer token is never sent in cleartext.
 
 ### 2. Android Client
 
 1. Open `android/` in Android Studio (or build with Gradle).
 2. Install on your Android device and grant Microphone + Notification permissions.
-3. Set **Mac server URL** to `http://<your-mac-lan-or-tailscale-ip>:8787`.
+3. Set **Mac server URL** to `https://<your-mac>.ts.net` and **API token** to your `MURMUR_API_TOKEN`.
 4. Tap **Start listening** to capture speech in the background (stop anytime from the app or notification), then **Sync** to transcribe and label speakers.

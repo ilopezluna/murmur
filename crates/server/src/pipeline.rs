@@ -240,7 +240,27 @@ where
         }
     }
 
-    /// Processes a recorded 16 kHz mono WAV clip, persisting segments and enforcing retention.
+    /// Decodes a WAV clip, runs VAD, and extracts `(text, embedding)` pairs without holding DB locks.
+    pub fn extract_segments(&self, wav_path: &Path) -> Result<Vec<(String, Embedding)>, PipelineError> {
+        let pcm = decode_wav_16khz_mono(wav_path)?;
+        let windows = self.vad.detect_speech(&pcm)?;
+        let mut items = Vec::with_capacity(windows.len());
+
+        for window in windows {
+            let slice = &pcm[window.start..window.end];
+            let text = self.transcriber.transcribe(slice)?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let embedding = self.embedder.extract_embedding(slice)?;
+            items.push((trimmed.to_string(), embedding));
+        }
+
+        Ok(items)
+    }
+
+    /// Processes a recorded 16 kHz mono WAV clip, persisting segments atomically and enforcing retention.
     pub fn process_wav_clip(
         &self,
         store: &mut SqliteStore,
@@ -249,36 +269,43 @@ where
         wav_path: &Path,
         recorded_at: DateTime<Utc>,
     ) -> Result<Vec<TranscriptSegment>, PipelineError> {
-        let pcm = decode_wav_16khz_mono(wav_path)?;
-        let windows = self.vad.detect_speech(&pcm)?;
         let policy = store.retention_policy()?;
         let keep_audio = !policy.should_delete_immediately();
 
-        if keep_audio && !windows.is_empty() {
-            store.save_clip(clip_id, &wav_path.to_string_lossy(), recorded_at)?;
-        }
+        let _delete_guard = if !keep_audio {
+            Some(DeleteOnDrop(wav_path.to_path_buf()))
+        } else {
+            None
+        };
 
-        let mut recorded_segments = Vec::new();
-        for window in windows {
-            let slice = &pcm[window.start..window.end];
-            let text = self.transcriber.transcribe(slice)?;
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                continue;
+        let items = self.extract_segments(wav_path)?;
+        if items.is_empty() {
+            if wav_path.exists() {
+                let _ = std::fs::remove_file(wav_path);
             }
-
-            let embedding = self.embedder.extract_embedding(slice)?;
-            let clip_ref = if keep_audio { Some(clip_id) } else { None };
-            let seg =
-                store.record_segment(registry, trimmed, embedding, clip_ref, recorded_at)?;
-            recorded_segments.push(seg);
+            return Ok(Vec::new());
         }
 
-        if !keep_audio && wav_path.exists() {
-            std::fs::remove_file(wav_path)?;
-        }
+        let clip_ref = if keep_audio {
+            Some((clip_id, wav_path.to_string_lossy().into_owned()))
+        } else {
+            None
+        };
+        let clip_tuple = clip_ref.as_ref().map(|(id, path)| (*id, path.as_str()));
 
+        let recorded_segments =
+            store.record_clip_batch(registry, Some(clip_id), clip_tuple, &items, recorded_at)?;
         Ok(recorded_segments)
+    }
+}
+
+struct DeleteOnDrop(PathBuf);
+
+impl Drop for DeleteOnDrop {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
 }
 
@@ -367,5 +394,72 @@ mod tests {
         assert_eq!(segments[0].text, "Hola Daniela");
         assert!(!wav_path.exists(), "audio file must be deleted when retention is disabled");
         assert!(store.list_clips().unwrap().is_empty());
+    }
+
+    #[test]
+    fn silent_clip_is_deleted_even_when_retention_is_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav_path = dir.path().join("silent.wav");
+        write_test_wav(&wav_path, &vec![0.0_f32; 8_000]);
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let mut registry = store.load_registry().unwrap();
+        let processor = PipelineProcessor::new(
+            EnergyVad::default(),
+            FakeTranscriber("ignored"),
+            FakeEmbedder(vec![1.0, 0.0, 0.0]),
+        );
+
+        let segments = processor
+            .process_wav_clip(&mut store, &mut registry, "silent-1", &wav_path, Utc::now())
+            .unwrap();
+        assert!(segments.is_empty());
+        assert!(!wav_path.exists());
+        assert!(store.list_clips().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_transcription_leaves_no_partial_state_and_allows_retry() {
+        struct FailingTranscriber;
+        impl Transcriber for FailingTranscriber {
+            fn transcribe(&self, _pcm_16khz: &[f32]) -> Result<String, PipelineError> {
+                Err(PipelineError::Transcription("whisper-cli missing".into()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav_path = dir.path().join("retry.wav");
+        let mut samples = Vec::new();
+        for i in 0..8_000 {
+            let t = i as f32 / TARGET_SAMPLE_RATE as f32;
+            samples.push(0.25 * (2.0 * PI * 300.0 * t).sin());
+        }
+        write_test_wav(&wav_path, &samples);
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let mut registry = store.load_registry().unwrap();
+        let failing = PipelineProcessor::new(
+            EnergyVad::default(),
+            FailingTranscriber,
+            FakeEmbedder(vec![1.0, 0.0, 0.0]),
+        );
+
+        let err = failing
+            .process_wav_clip(&mut store, &mut registry, "retry-1", &wav_path, Utc::now())
+            .unwrap_err();
+        assert!(matches!(err, PipelineError::Transcription(_)));
+        assert!(store.list_clips().unwrap().is_empty());
+        assert!(registry.segments().is_empty());
+
+        let working = PipelineProcessor::new(
+            EnergyVad::default(),
+            FakeTranscriber("Recovered"),
+            FakeEmbedder(vec![1.0, 0.0, 0.0]),
+        );
+        let segs = working
+            .process_wav_clip(&mut store, &mut registry, "retry-1", &wav_path, Utc::now())
+            .unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].text, "Recovered");
     }
 }

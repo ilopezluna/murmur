@@ -39,9 +39,22 @@ class MurmurApiClient(
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val wavMediaType = "audio/wav".toMediaType()
 
-    suspend fun syncPendingClips(baseUrl: String, clipsDir: File): Result<Int> =
+    private fun normalizeSecureBaseUrl(baseUrl: String): String {
+        val trimmed = baseUrl.trim().trimEnd('/')
+        val parsed = java.net.URI(trimmed)
+        val isHttps = parsed.scheme.equals("https", ignoreCase = true)
+        val isLoopback = parsed.scheme.equals("http", ignoreCase = true) &&
+            (parsed.host == "127.0.0.1" || parsed.host == "localhost" || parsed.host == "10.0.2.2")
+        require(isHttps || isLoopback) {
+            "Use https:// (e.g. via Tailscale Serve) so the API token is never sent in cleartext"
+        }
+        return trimmed
+    }
+
+    suspend fun syncPendingClips(baseUrl: String, token: String, clipsDir: File): Result<Int> =
         withContext(Dispatchers.IO) {
             runCatching {
+                val safeBase = normalizeSecureBaseUrl(baseUrl)
                 val files = clipsDir.listFiles { f -> f.extension == "wav" }
                     ?.sortedBy { it.name }
                     ?: emptyList()
@@ -49,13 +62,18 @@ class MurmurApiClient(
                 for (file in files) {
                     val clipId = file.nameWithoutExtension
                     val request = Request.Builder()
-                        .url("${baseUrl.trimEnd('/')}/api/clips")
+                        .url("$safeBase/api/clips")
+                        .header("Authorization", "Bearer ${token.trim()}")
                         .header("x-clip-id", clipId)
                         .post(file.asRequestBody(wavMediaType))
                         .build()
 
                     client.newCall(request).execute().use { response ->
-                        check(response.isSuccessful) { "upload failed (${response.code})" }
+                        if (response.code == 409) {
+                            // Clip was already ingested on the server; safe to delete locally.
+                        } else {
+                            check(response.isSuccessful) { "upload failed (${response.code})" }
+                        }
                     }
                     file.delete()
                     uploaded += 1
@@ -64,12 +82,18 @@ class MurmurApiClient(
             }
         }
 
-    suspend fun fetchTimeline(baseUrl: String, speakerFilter: String? = null): Result<List<TimelineEntry>> =
+    suspend fun fetchTimeline(
+        baseUrl: String,
+        token: String,
+        speakerFilter: String? = null,
+    ): Result<List<TimelineEntry>> =
         withContext(Dispatchers.IO) {
             runCatching {
+                val safeBase = normalizeSecureBaseUrl(baseUrl)
                 val suffix = if (speakerFilter.isNullOrBlank()) "" else "?speaker=${speakerFilter.trim()}"
                 val request = Request.Builder()
-                    .url("${baseUrl.trimEnd('/')}/api/timeline$suffix")
+                    .url("$safeBase/api/timeline$suffix")
+                    .header("Authorization", "Bearer ${token.trim()}")
                     .get()
                     .build()
 
@@ -91,13 +115,15 @@ class MurmurApiClient(
             }
         }
 
-    suspend fun labelSpeaker(baseUrl: String, clusterId: String, name: String): Result<Unit> =
+    suspend fun labelSpeaker(baseUrl: String, token: String, clusterId: String, name: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
+                val safeBase = normalizeSecureBaseUrl(baseUrl)
                 val body = JSONObject().put("name", name.trim()).toString().toRequestBody(jsonMediaType)
                 val encodedCluster = java.net.URLEncoder.encode(clusterId, "UTF-8").replace("+", "%20")
                 val request = Request.Builder()
-                    .url("${baseUrl.trimEnd('/')}/api/speakers/$encodedCluster/label")
+                    .url("$safeBase/api/speakers/$encodedCluster/label")
+                    .header("Authorization", "Bearer ${token.trim()}")
                     .post(body)
                     .build()
 
@@ -107,11 +133,13 @@ class MurmurApiClient(
             }
         }
 
-    suspend fun fetchRetention(baseUrl: String): Result<RetentionSettings> =
+    suspend fun fetchRetention(baseUrl: String, token: String): Result<RetentionSettings> =
         withContext(Dispatchers.IO) {
             runCatching {
+                val safeBase = normalizeSecureBaseUrl(baseUrl)
                 val request = Request.Builder()
-                    .url("${baseUrl.trimEnd('/')}/api/settings/retention")
+                    .url("$safeBase/api/settings/retention")
+                    .header("Authorization", "Bearer ${token.trim()}")
                     .get()
                     .build()
                 client.newCall(request).execute().use { response ->
@@ -125,16 +153,18 @@ class MurmurApiClient(
             }
         }
 
-    suspend fun updateRetention(baseUrl: String, settings: RetentionSettings): Result<Unit> =
+    suspend fun updateRetention(baseUrl: String, token: String, settings: RetentionSettings): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
+                val safeBase = normalizeSecureBaseUrl(baseUrl)
                 val payload = JSONObject()
                     .put("enabled", settings.enabled)
                     .put("max_age_days", settings.maxAgeDays)
                     .toString()
                     .toRequestBody(jsonMediaType)
                 val request = Request.Builder()
-                    .url("${baseUrl.trimEnd('/')}/api/settings/retention")
+                    .url("$safeBase/api/settings/retention")
+                    .header("Authorization", "Bearer ${token.trim()}")
                     .put(payload)
                     .build()
                 client.newCall(request).execute().use { response ->

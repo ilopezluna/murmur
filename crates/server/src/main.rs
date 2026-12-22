@@ -6,8 +6,11 @@ pub mod pipeline;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use chrono::Utc;
 use murmur_core::speaker::Embedding;
+use tokio::sync::Semaphore;
 
 use crate::api::AppState;
 use crate::db::SqliteStore;
@@ -31,22 +34,47 @@ async fn main() {
     let data_dir = PathBuf::from(std::env::var("MURMUR_DATA_DIR").unwrap_or_else(|_| "data".into()));
     std::fs::create_dir_all(&data_dir).expect("failed to create data directory");
 
+    let api_token = std::env::var("MURMUR_API_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .expect("MURMUR_API_TOKEN must be set before starting murmur-server");
+
     let model_path = PathBuf::from(
         std::env::var("MURMUR_WHISPER_MODEL").unwrap_or_else(|_| "models/ggml-large-v3-turbo.bin".into()),
     );
 
-    let store = SqliteStore::open(data_dir.join("murmur.db")).expect("failed to open sqlite db");
+    let mut store = SqliteStore::open(data_dir.join("murmur.db")).expect("failed to open sqlite db");
+    if let Err(err) = store.run_retention_cleanup(Utc::now()) {
+        eprintln!("warning: startup retention cleanup failed: {err}");
+    }
     let registry = store.load_registry().expect("failed to load registry");
 
     let state = Arc::new(AppState {
         store: Mutex::new(store),
         registry: Mutex::new(registry),
-        processor: PipelineProcessor::new(
+        processor: Arc::new(PipelineProcessor::new(
             EnergyVad::default(),
             WhisperCliTranscriber::new(model_path),
             FallbackEmbedder,
-        ),
+        )),
+        extraction_semaphore: Arc::new(Semaphore::new(1)),
         clips_dir: data_dir.join("clips"),
+        api_token,
+    });
+
+    let cleanup_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        interval.tick().await; // skip immediate tick (already ran at startup)
+        loop {
+            interval.tick().await;
+            if let Ok(mut guard) = cleanup_state.store.lock()
+                && let Err(err) = guard.run_retention_cleanup(Utc::now())
+            {
+                eprintln!("warning: periodic retention cleanup failed: {err}");
+            }
+        }
     });
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8787")

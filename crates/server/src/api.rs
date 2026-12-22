@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -13,16 +14,21 @@ use chrono::{DateTime, Utc};
 use murmur_core::retention::{DEFAULT_RETENTION_DAYS, RetentionPolicy};
 use murmur_core::speaker::{SpeakerError, SpeakerRegistry};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::db::{DbError, SqliteStore, TimelineEntry};
-use crate::pipeline::{PipelineError, PipelineProcessor, SpeakerEmbedder, Transcriber, VoiceActivityDetector};
+use crate::pipeline::{
+    PipelineError, PipelineProcessor, SpeakerEmbedder, Transcriber, VoiceActivityDetector,
+};
 
 /// Shared authoritative application state.
 pub struct AppState<V, T, E> {
     pub store: Mutex<SqliteStore>,
     pub registry: Mutex<SpeakerRegistry>,
-    pub processor: PipelineProcessor<V, T, E>,
+    pub processor: Arc<PipelineProcessor<V, T, E>>,
+    pub extraction_semaphore: Arc<Semaphore>,
     pub clips_dir: PathBuf,
+    pub api_token: String,
 }
 
 #[derive(Serialize)]
@@ -48,7 +54,9 @@ struct ErrorBody {
 
 pub enum ApiError {
     BadRequest(String),
+    Unauthorized(String),
     NotFound(String),
+    Conflict(String),
     Internal(String),
 }
 
@@ -56,7 +64,9 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, msg) = match self {
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+            ApiError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, m),
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
+            ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
             ApiError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
         };
         (status, Json(ErrorBody { error: msg })).into_response()
@@ -93,8 +103,7 @@ where
     T: Transcriber + 'static,
     E: SpeakerEmbedder + 'static,
 {
-    Router::new()
-        .route("/health", get(health))
+    let protected = Router::new()
         .route("/api/clips", post(upload_clip::<V, T, E>))
         .route("/api/timeline", get(get_timeline::<V, T, E>))
         .route("/api/speakers/{cluster_id}/label", post(label_speaker::<V, T, E>))
@@ -102,7 +111,32 @@ where
             "/api/settings/retention",
             get(get_retention::<V, T, E>).put(update_retention::<V, T, E>),
         )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_token::<V, T, E>,
+        ));
+
+    Router::new()
+        .route("/health", get(health))
+        .merge(protected)
         .with_state(state)
+}
+
+async fn require_bearer_token<V, T, E>(
+    State(state): State<Arc<AppState<V, T, E>>>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let provided = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+
+    match provided {
+        Some(token) if token == state.api_token => Ok(next.run(req).await),
+        _ => Err(ApiError::Unauthorized("missing or invalid bearer token".to_string())),
+    }
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -112,28 +146,42 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
+fn validate_clip_id(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.contains("..")
+        || trimmed.starts_with('.')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        return Err(ApiError::BadRequest(
+            "x-clip-id must be 1..=128 ASCII chars ([A-Za-z0-9._-]) without '..'".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 async fn upload_clip<V, T, E>(
     State(state): State<Arc<AppState<V, T, E>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Vec<TimelineEntry>>), ApiError>
 where
-    V: VoiceActivityDetector,
-    T: Transcriber,
-    E: SpeakerEmbedder,
+    V: VoiceActivityDetector + 'static,
+    T: Transcriber + 'static,
+    E: SpeakerEmbedder + 'static,
 {
     if body.is_empty() {
         return Err(ApiError::BadRequest("empty audio payload".to_string()));
     }
 
     let now = Utc::now();
-    let clip_id = headers
-        .get("x-clip-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("clip-{}", now.timestamp_nanos_opt().unwrap_or(0)));
+    let clip_id = match headers.get("x-clip-id").and_then(|v| v.to_str().ok()) {
+        Some(raw) => validate_clip_id(raw)?,
+        None => format!("clip-{}", now.timestamp_nanos_opt().unwrap_or(0)),
+    };
 
     let recorded_at = headers
         .get("x-recorded-at")
@@ -142,27 +190,89 @@ where
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or(now);
 
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store lock poisoned".to_string()))?;
+        if store.clip_exists(&clip_id)? {
+            return Err(ApiError::Conflict(format!("clip `{clip_id}` already exists")));
+        }
+    }
+
     std::fs::create_dir_all(&state.clips_dir)
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let safe_id: String = clip_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    let wav_path = state.clips_dir.join(format!("{safe_id}.wav"));
-    std::fs::write(&wav_path, &body).map_err(|e| ApiError::Internal(e.to_string()))?;
+
+    let temp_file = tempfile::Builder::new()
+        .prefix("upload-")
+        .suffix(".wav")
+        .tempfile_in(&state.clips_dir)
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    std::fs::write(temp_file.path(), &body).map_err(|e| ApiError::Internal(e.to_string()))?;
+
+    // Serialize heavy Whisper/embedding extraction (1 at a time) without holding DB/registry locks.
+    let _permit = state
+        .extraction_semaphore
+        .acquire()
+        .await
+        .map_err(|_| ApiError::Internal("extraction semaphore closed".to_string()))?;
+    let processor = state.processor.clone();
+    let temp_path = temp_file.path().to_path_buf();
+    let items = tokio::task::spawn_blocking(move || processor.extract_segments(&temp_path))
+        .await
+        .map_err(|e| ApiError::Internal(format!("pipeline worker panicked: {e}")))??;
+    drop(_permit);
+
+    if items.is_empty() {
+        return Ok((StatusCode::CREATED, Json(Vec::new())));
+    }
 
     let mut store = state
         .store
         .lock()
         .map_err(|_| ApiError::Internal("store lock poisoned".to_string()))?;
+    if store.clip_exists(&clip_id)? {
+        return Err(ApiError::Conflict(format!("clip `{clip_id}` already exists")));
+    }
+
+    let policy = store.retention_policy()?;
+    let keep_audio = !policy.should_delete_immediately();
+    let final_path = state.clips_dir.join(format!("{clip_id}.wav"));
+
+    // Place the audio file before committing SQLite so failed file placement leaves zero DB changes.
+    if keep_audio {
+        temp_file
+            .persist(&final_path)
+            .map_err(|err| ApiError::Internal(format!("failed to persist clip: {}", err.error)))?;
+    }
+
     let mut registry = state
         .registry
         .lock()
         .map_err(|_| ApiError::Internal("registry lock poisoned".to_string()))?;
 
-    let segments = state
-        .processor
-        .process_wav_clip(&mut store, &mut registry, &safe_id, &wav_path, recorded_at)?;
+    let clip_meta = if keep_audio {
+        Some((clip_id.as_str(), final_path.to_string_lossy().into_owned()))
+    } else {
+        None
+    };
+    let clip_tuple = clip_meta.as_ref().map(|(id, p)| (*id, p.as_str()));
+
+    let segments = match store.record_clip_batch(
+        &mut registry,
+        Some(&clip_id),
+        clip_tuple,
+        &items,
+        recorded_at,
+    ) {
+        Ok(segs) => segs,
+        Err(err) => {
+            if keep_audio {
+                let _ = std::fs::remove_file(&final_path);
+            }
+            return Err(err.into());
+        }
+    };
 
     let entries = segments
         .into_iter()
@@ -253,6 +363,8 @@ mod tests {
     use super::*;
     use crate::pipeline::{EnergyVad, TARGET_SAMPLE_RATE};
 
+    const TEST_TOKEN: &str = "test-secret-token";
+
     struct TestTranscriber;
     impl Transcriber for TestTranscriber {
         fn transcribe(&self, _pcm_16khz: &[f32]) -> Result<String, PipelineError> {
@@ -287,43 +399,139 @@ mod tests {
         buf.into_inner()
     }
 
+    fn test_state(clips_dir: PathBuf) -> Arc<AppState<EnergyVad, TestTranscriber, TestEmbedder>> {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let registry = store.load_registry().unwrap();
+        Arc::new(AppState {
+            store: Mutex::new(store),
+            registry: Mutex::new(registry),
+            processor: Arc::new(PipelineProcessor::new(
+                EnergyVad::default(),
+                TestTranscriber,
+                TestEmbedder,
+            )),
+            extraction_semaphore: Arc::new(Semaphore::new(1)),
+            clips_dir,
+            api_token: TEST_TOKEN.to_string(),
+        })
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_api_requests_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(test_state(dir.path().join("clips")));
+
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/timeline").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        let health_res = app
+            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health_res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn invalid_or_duplicate_uploads_never_leave_files_or_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let clips_dir = dir.path().join("clips");
+        let app = router(test_state(clips_dir.clone()));
+
+        // Invalid WAV is rejected and leaves no files in clips_dir.
+        let bad_req = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "bad-clip")
+            .body(Body::from(b"not-a-wav".to_vec()))
+            .unwrap();
+        let res = app.clone().oneshot(bad_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(!clips_dir.join("bad-clip.wav").exists());
+
+        // Valid upload with Android-style timestamped clip_id succeeds, then duplicate returns 409 Conflict.
+        let ok_req = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "2026-12-22T10-50-00.123456Z_abc")
+            .body(Body::from(make_wav_bytes()))
+            .unwrap();
+        let res = app.clone().oneshot(ok_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+
+        let dup_req = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "2026-12-22T10-50-00.123456Z_abc")
+            .body(Body::from(make_wav_bytes()))
+            .unwrap();
+        let res = app.clone().oneshot(dup_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+
+        // Duplicate detection persists even when retention is disabled (no audio_clips row).
+        let ret_req = Request::builder()
+            .method("PUT")
+            .uri("/api/settings/retention")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"enabled":false,"max_age_days":30}"#))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(ret_req).await.unwrap().status(), StatusCode::OK);
+
+        let no_ret_req = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "clip-no-ret")
+            .body(Body::from(make_wav_bytes()))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(no_ret_req).await.unwrap().status(), StatusCode::CREATED);
+
+        let retry_no_ret = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "clip-no-ret")
+            .body(Body::from(make_wav_bytes()))
+            .unwrap();
+        assert_eq!(app.oneshot(retry_no_ret).await.unwrap().status(), StatusCode::CONFLICT);
+    }
+
     #[tokio::test]
     async fn upload_label_and_query_timeline_end_to_end() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SqliteStore::open_in_memory().unwrap();
-        let registry = store.load_registry().unwrap();
-        let state = Arc::new(AppState {
-            store: Mutex::new(store),
-            registry: Mutex::new(registry),
-            processor: PipelineProcessor::new(EnergyVad::default(), TestTranscriber, TestEmbedder),
-            clips_dir: dir.path().join("clips"),
-        });
-        let app = router(state);
+        let app = router(test_state(dir.path().join("clips")));
 
-        // 1. Upload a clip -> Unknown #1
         let upload_req = Request::builder()
             .method("POST")
             .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
             .header("x-clip-id", "clip-abc")
             .body(Body::from(make_wav_bytes()))
             .unwrap();
         let res = app.clone().oneshot(upload_req).await.unwrap();
         assert_eq!(res.status(), StatusCode::CREATED);
 
-        // 2. Label Unknown #1 -> Daniela
         let label_req = Request::builder()
             .method("POST")
             .uri("/api/speakers/Unknown%20%231/label")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
             .header("content-type", "application/json")
             .body(Body::from(r#"{"name":"Daniela"}"#))
             .unwrap();
         let res = app.clone().oneshot(label_req).await.unwrap();
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
 
-        // 3. Query timeline filtered by Daniela
         let tl_req = Request::builder()
             .method("GET")
             .uri("/api/timeline?speaker=Daniela")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
             .body(Body::empty())
             .unwrap();
         let res = app.oneshot(tl_req).await.unwrap();

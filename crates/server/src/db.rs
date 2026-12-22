@@ -85,6 +85,14 @@ impl SqliteStore {
                 recorded_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS processed_clips (
+                clip_id TEXT PRIMARY KEY,
+                processed_at TEXT NOT NULL
+            );
+
+            INSERT OR IGNORE INTO processed_clips (clip_id, processed_at)
+            SELECT id, recorded_at FROM audio_clips;
+
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -141,6 +149,87 @@ impl SqliteStore {
             DEFAULT_MATCH_THRESHOLD,
             DEFAULT_SUGGESTION_THRESHOLD,
         ))
+    }
+
+    /// Returns `true` if a clip with `clip_id` has already been processed (even if audio was deleted).
+    pub fn clip_exists(&self, clip_id: &str) -> Result<bool, DbError> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM processed_clips WHERE clip_id = ?1",
+                params![clip_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Atomically persists processed clip ID, optional audio clip metadata, all touched
+    /// speaker clusters, and all segments from a single clip in one SQLite transaction.
+    pub fn record_clip_batch(
+        &mut self,
+        registry: &mut SpeakerRegistry,
+        processed_clip_id: Option<&str>,
+        clip: Option<(&str, &str)>,
+        items: &[(String, Embedding)],
+        recorded_at: DateTime<Utc>,
+    ) -> Result<Vec<TranscriptSegment>, DbError> {
+        let batch = registry.plan_batch(items)?;
+        let tx = self.conn.transaction()?;
+
+        if let Some(id) = processed_clip_id {
+            tx.execute(
+                "INSERT INTO processed_clips (clip_id, processed_at) VALUES (?1, ?2)",
+                params![id, recorded_at.to_rfc3339()],
+            )?;
+        }
+
+        if let Some((clip_id, file_path)) = clip {
+            tx.execute(
+                "INSERT INTO audio_clips (id, file_path, recorded_at) VALUES (?1, ?2, ?3)",
+                params![clip_id, file_path, recorded_at.to_rfc3339()],
+            )?;
+        }
+
+        for cluster in &batch.touched_clusters {
+            let centroid_json = serde_json::to_string(&cluster.centroid)?;
+            tx.execute(
+                "INSERT INTO speakers (id, display_name, centroid_json, sample_count)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                   display_name = excluded.display_name,
+                   centroid_json = excluded.centroid_json,
+                   sample_count = excluded.sample_count",
+                params![
+                    cluster.id,
+                    cluster.display_name,
+                    centroid_json,
+                    cluster.sample_count as i64
+                ],
+            )?;
+        }
+
+        let clip_ref = clip.map(|(id, _)| id);
+        let recorded_str = recorded_at.to_rfc3339();
+        for seg in &batch.segments {
+            tx.execute(
+                "INSERT INTO segments (id, cluster_id, text, suggested_name, clip_id, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    seg.id as i64,
+                    seg.cluster_id,
+                    seg.text,
+                    seg.suggested_name,
+                    clip_ref,
+                    recorded_str
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        let result = batch.segments.clone();
+        registry.commit_batch(batch);
+        Ok(result)
     }
 
     /// Ingests a speech segment through `registry` and persists the updated cluster and segment.
@@ -319,6 +408,32 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Retries any pending deletions and expires clips exceeding the retention policy.
+    pub fn run_retention_cleanup(&mut self, now: DateTime<Utc>) -> Result<usize, DbError> {
+        let mut deleted = 0;
+
+        for (id, path) in self.list_pending_deletions()? {
+            if remove_file_if_exists(Path::new(&path)) {
+                self.confirm_clip_deleted(&id)?;
+                deleted += 1;
+            }
+        }
+
+        let policy = self.retention_policy()?;
+        let clips = self.list_clips()?;
+        let eval = policy.evaluate(&clips, now);
+        if !eval.expired_ids.is_empty() {
+            for (id, path) in self.mark_clips_for_deletion(&eval.expired_ids)? {
+                if remove_file_if_exists(Path::new(&path)) {
+                    self.confirm_clip_deleted(&id)?;
+                    deleted += 1;
+                }
+            }
+        }
+
+        Ok(deleted)
+    }
+
     /// Reads the persisted audio retention policy (defaults to enabled, 30 days).
     pub fn retention_policy(&self) -> Result<RetentionPolicy, DbError> {
         let enabled: Option<String> = self
@@ -361,6 +476,17 @@ impl SqliteStore {
         )?;
         tx.commit()?;
         Ok(())
+    }
+}
+
+fn remove_file_if_exists(path: &Path) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            eprintln!("warning: failed to remove expired clip {}: {e}", path.display());
+            false
+        }
     }
 }
 
