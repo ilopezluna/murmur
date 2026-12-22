@@ -18,8 +18,10 @@ class EnergyVad(
     }
     private val activeBuffer = ArrayList<Short>()
     private var inSpeech = false
+    private var bufferedFrames = 0
     private var speechFrames = 0
     private var silenceFrames = 0
+    private var continuationFromSplit = false
 
     /**
      * Feeds a 30 ms frame (480 samples at 16 kHz).
@@ -39,18 +41,21 @@ class EnergyVad(
             inSpeech = true
             speechFrames += 1
             silenceFrames = 0
-            for (s in frame) activeBuffer.add(s)
-            if (speechFrames >= maxSpeechFrames) {
-                return flush()
+            appendFrame(frame)
+            if (bufferedFrames >= maxSpeechFrames) {
+                return splitAtLimit()
             }
             return null
         }
 
         if (inSpeech) {
             silenceFrames += 1
-            for (s in frame) activeBuffer.add(s)
+            appendFrame(frame)
             if (silenceFrames > hangoverFrames) {
                 return flush()
+            }
+            if (bufferedFrames >= maxSpeechFrames) {
+                return splitAtLimit()
             }
         }
 
@@ -59,15 +64,44 @@ class EnergyVad(
 
     /** Flushes any buffered speech clip when recording stops. */
     fun flush(): ShortArray? {
-        val result = if (inSpeech && speechFrames >= minSpeechFrames) {
+        val result = if (isAcceptedSpeech()) {
             activeBuffer.toShortArray()
         } else {
             null
         }
+        resetState()
+        return result
+    }
+
+    private fun appendFrame(frame: ShortArray) {
+        for (s in frame) activeBuffer.add(s)
+        bufferedFrames += 1
+    }
+
+    private fun isAcceptedSpeech(): Boolean =
+        inSpeech && (speechFrames >= minSpeechFrames || (continuationFromSplit && speechFrames > 0))
+
+    private fun splitAtLimit(): ShortArray? {
+        if (!isAcceptedSpeech()) {
+            resetState()
+            return null
+        }
+        val clip = activeBuffer.toShortArray()
         activeBuffer.clear()
-        inSpeech = false
+        bufferedFrames = 0
         speechFrames = 0
         silenceFrames = 0
-        return result
+        inSpeech = true
+        continuationFromSplit = true
+        return clip
+    }
+
+    private fun resetState() {
+        activeBuffer.clear()
+        inSpeech = false
+        bufferedFrames = 0
+        speechFrames = 0
+        silenceFrames = 0
+        continuationFromSplit = false
     }
 }
