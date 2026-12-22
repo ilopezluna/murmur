@@ -374,8 +374,19 @@ mod tests {
             .into_iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
-        assert!(args.contains(&"--suppress-nst".to_string()));
-        assert!(!args.contains(&"--vad".to_string()));
+        assert_eq!(
+            args,
+            vec![
+                "-m",
+                "models/ggml-large-v3-turbo.bin",
+                "-l",
+                "auto",
+                "-nt",
+                "--suppress-nst",
+                "-f",
+                "/tmp/clip.wav",
+            ]
+        );
 
         let with_vad = base.with_vad_model(Some(PathBuf::from("models/ggml-silero-v6.2.0.bin")));
         let vad_args: Vec<String> = with_vad
@@ -383,13 +394,26 @@ mod tests {
             .into_iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
-        assert!(vad_args.contains(&"--vad".to_string()));
-        assert!(vad_args.contains(&"-vm".to_string()));
-        assert!(vad_args.contains(&"models/ggml-silero-v6.2.0.bin".to_string()));
-        assert!(vad_args.contains(&"--vad-min-silence-duration-ms".to_string()));
-        assert!(vad_args.contains(&"800".to_string()));
-        assert!(vad_args.contains(&"--vad-speech-pad-ms".to_string()));
-        assert!(vad_args.contains(&"300".to_string()));
+        assert_eq!(
+            vad_args,
+            vec![
+                "-m",
+                "models/ggml-large-v3-turbo.bin",
+                "-l",
+                "auto",
+                "-nt",
+                "--suppress-nst",
+                "--vad",
+                "-vm",
+                "models/ggml-silero-v6.2.0.bin",
+                "--vad-min-silence-duration-ms",
+                "800",
+                "--vad-speech-pad-ms",
+                "300",
+                "-f",
+                "/tmp/clip.wav",
+            ]
+        );
     }
 
     #[test]
