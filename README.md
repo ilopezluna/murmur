@@ -36,6 +36,8 @@ MURMUR_WHISPER_MODEL=./models/ggml-large-v3-turbo.bin \
   cargo run -p murmur-server
 ```
 
+Optional: set `MURMUR_VAD_MODEL=./models/ggml-silero-v6.2.0.bin` to enable `whisper-cli`'s built-in Silero VAD (`--vad`).
+
 The server listens on `0.0.0.0:8787`. Expose it over HTTPS (for example, `tailscale serve 8787`) so the bearer token is never sent in cleartext.
 
 ### 2. Android Client

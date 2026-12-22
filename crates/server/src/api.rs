@@ -367,7 +367,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::pipeline::{EnergyVad, TARGET_SAMPLE_RATE};
+    use crate::pipeline::{TARGET_SAMPLE_RATE, WholeClipVad};
 
     const TEST_TOKEN: &str = "test-secret-token";
 
@@ -409,14 +409,14 @@ mod tests {
         make_wav_bytes_with_samples(8_000)
     }
 
-    fn test_state(clips_dir: PathBuf) -> Arc<AppState<EnergyVad, TestTranscriber, TestEmbedder>> {
+    fn test_state(clips_dir: PathBuf) -> Arc<AppState<WholeClipVad, TestTranscriber, TestEmbedder>> {
         let store = SqliteStore::open_in_memory().unwrap();
         let registry = store.load_registry().unwrap();
         Arc::new(AppState {
             store: Mutex::new(store),
             registry: Mutex::new(registry),
             processor: Arc::new(PipelineProcessor::new(
-                EnergyVad::default(),
+                WholeClipVad::default(),
                 TestTranscriber,
                 TestEmbedder,
             )),

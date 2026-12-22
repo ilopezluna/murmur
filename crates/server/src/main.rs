@@ -15,7 +15,7 @@ use tokio::sync::Semaphore;
 use crate::api::AppState;
 use crate::db::SqliteStore;
 use crate::pipeline::{
-    EnergyVad, PipelineError, PipelineProcessor, SpeakerEmbedder, WhisperCliTranscriber,
+    PipelineError, PipelineProcessor, SpeakerEmbedder, WhisperCliTranscriber, WholeClipVad,
 };
 
 /// Placeholder deterministic embedder until an ONNX Wespeaker model is configured.
@@ -43,6 +43,11 @@ async fn main() {
     let model_path = PathBuf::from(
         std::env::var("MURMUR_WHISPER_MODEL").unwrap_or_else(|_| "models/ggml-large-v3-turbo.bin".into()),
     );
+    let vad_model_path = std::env::var("MURMUR_VAD_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
 
     let mut store = SqliteStore::open(data_dir.join("murmur.db")).expect("failed to open sqlite db");
     if let Err(err) = store.run_retention_cleanup(Utc::now()) {
@@ -54,8 +59,8 @@ async fn main() {
         store: Mutex::new(store),
         registry: Mutex::new(registry),
         processor: Arc::new(PipelineProcessor::new(
-            EnergyVad::default(),
-            WhisperCliTranscriber::new(model_path),
+            WholeClipVad::default(),
+            WhisperCliTranscriber::new(model_path).with_vad_model(vad_model_path),
             FallbackEmbedder,
         )),
         extraction_semaphore: Arc::new(Semaphore::new(1)),

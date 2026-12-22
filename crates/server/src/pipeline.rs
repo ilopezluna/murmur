@@ -1,5 +1,6 @@
 //! Audio decoding, VAD segmentation, transcription, and speaker embedding pipeline.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -88,75 +89,37 @@ pub fn decode_wav_16khz_mono(path: &Path) -> Result<Vec<f32>, PipelineError> {
     Ok(samples)
 }
 
-/// Deterministic RMS energy VAD for lightweight local segmentation and testing.
+/// Passes an already-segmented clip through as a single window unless it is pure silence.
+///
+/// Android performs on-device VAD before uploading clips; splitting again on short RMS dips
+/// shreds sentences into short, context-free fragments that degrade Whisper accuracy.
 #[derive(Debug, Clone)]
-pub struct EnergyVad {
-    pub rms_threshold: f32,
-    pub frame_samples: usize,
-    pub min_speech_frames: usize,
-    pub hangover_frames: usize,
+pub struct WholeClipVad {
+    /// Minimum overall RMS energy required to consider a clip non-silent.
+    pub min_rms: f32,
 }
 
-impl Default for EnergyVad {
+impl Default for WholeClipVad {
     fn default() -> Self {
-        Self {
-            rms_threshold: 0.02,
-            frame_samples: 480, // 30 ms at 16 kHz
-            min_speech_frames: 5,
-            hangover_frames: 8,
-        }
+        Self { min_rms: 0.002 }
     }
 }
 
-impl VoiceActivityDetector for EnergyVad {
+impl VoiceActivityDetector for WholeClipVad {
     fn detect_speech(&self, pcm_16khz: &[f32]) -> Result<Vec<SpeechWindow>, PipelineError> {
-        if pcm_16khz.is_empty() || self.frame_samples == 0 {
+        if pcm_16khz.is_empty() {
             return Ok(Vec::new());
         }
 
-        let mut windows = Vec::new();
-        let mut active_start: Option<usize> = None;
-        let mut speech_frames = 0_usize;
-        let mut silence_frames = 0_usize;
-
-        for (idx, frame) in pcm_16khz.chunks(self.frame_samples).enumerate() {
-            let energy = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
-            let frame_start = idx * self.frame_samples;
-            let frame_end = (frame_start + frame.len()).min(pcm_16khz.len());
-
-            if energy >= self.rms_threshold {
-                if active_start.is_none() {
-                    active_start = Some(frame_start);
-                    speech_frames = 0;
-                }
-                speech_frames += 1;
-                silence_frames = 0;
-            } else if let Some(start) = active_start {
-                silence_frames += 1;
-                if silence_frames > self.hangover_frames {
-                    if speech_frames >= self.min_speech_frames {
-                        windows.push(SpeechWindow {
-                            start,
-                            end: frame_end,
-                        });
-                    }
-                    active_start = None;
-                    speech_frames = 0;
-                    silence_frames = 0;
-                }
-            }
+        let rms = (pcm_16khz.iter().map(|s| s * s).sum::<f32>() / pcm_16khz.len() as f32).sqrt();
+        if rms < self.min_rms {
+            return Ok(Vec::new());
         }
 
-        if let Some(start) = active_start
-            && speech_frames >= self.min_speech_frames
-        {
-            windows.push(SpeechWindow {
-                start,
-                end: pcm_16khz.len(),
-            });
-        }
-
-        Ok(windows)
+        Ok(vec![SpeechWindow {
+            start: 0,
+            end: pcm_16khz.len(),
+        }])
     }
 }
 
@@ -165,6 +128,7 @@ impl VoiceActivityDetector for EnergyVad {
 pub struct WhisperCliTranscriber {
     pub binary: PathBuf,
     pub model_path: PathBuf,
+    pub vad_model_path: Option<PathBuf>,
 }
 
 impl WhisperCliTranscriber {
@@ -172,7 +136,40 @@ impl WhisperCliTranscriber {
         Self {
             binary: PathBuf::from("whisper-cli"),
             model_path: model_path.into(),
+            vad_model_path: None,
         }
+    }
+
+    pub fn with_vad_model(mut self, vad_model_path: Option<PathBuf>) -> Self {
+        self.vad_model_path = vad_model_path;
+        self
+    }
+
+    pub(crate) fn build_args(&self, wav_path: &Path) -> Vec<OsString> {
+        let mut args: Vec<OsString> = vec![
+            "-m".into(),
+            self.model_path.as_os_str().to_os_string(),
+            "-l".into(),
+            "auto".into(),
+            "-nt".into(),
+            "--suppress-nst".into(),
+        ];
+
+        if let Some(vad_model) = &self.vad_model_path {
+            args.extend([
+                OsString::from("--vad"),
+                OsString::from("-vm"),
+                vad_model.as_os_str().to_os_string(),
+                OsString::from("--vad-min-silence-duration-ms"),
+                OsString::from("800"),
+                OsString::from("--vad-speech-pad-ms"),
+                OsString::from("300"),
+            ]);
+        }
+
+        args.push("-f".into());
+        args.push(wav_path.as_os_str().to_os_string());
+        args
     }
 }
 
@@ -200,13 +197,7 @@ impl Transcriber for WhisperCliTranscriber {
         }
 
         let output = Command::new(&self.binary)
-            .arg("-m")
-            .arg(&self.model_path)
-            .arg("-l")
-            .arg("auto")
-            .arg("-nt")
-            .arg("-f")
-            .arg(&temp_path)
+            .args(self.build_args(&temp_path))
             .output()
             .map_err(|e| PipelineError::Transcription(e.to_string()))?;
 
@@ -346,17 +337,59 @@ mod tests {
     }
 
     #[test]
-    fn energy_vad_skips_silence_and_detects_speech_tone() {
-        let mut samples = vec![0.0_f32; 8_000]; // 0.5s silence
+    fn whole_clip_vad_preserves_natural_pauses_and_skips_pure_silence() {
+        let vad = WholeClipVad::default();
+
+        // Pure silence is skipped.
+        assert!(vad.detect_speech(&vec![0.0_f32; 8_000]).unwrap().is_empty());
+
+        // Two speech bursts separated by a 500 ms pause stay together as one coherent window.
+        let mut samples = Vec::new();
         for i in 0..8_000 {
             let t = i as f32 / TARGET_SAMPLE_RATE as f32;
-            samples.push(0.25 * (2.0 * PI * 440.0 * t).sin());
+            samples.push(0.15 * (2.0 * PI * 440.0 * t).sin());
         }
-        samples.extend(vec![0.0_f32; 8_000]);
+        samples.extend(vec![0.0_f32; 8_000]); // 500 ms pause
+        for i in 0..8_000 {
+            let t = i as f32 / TARGET_SAMPLE_RATE as f32;
+            samples.push(0.15 * (2.0 * PI * 440.0 * t).sin());
+        }
 
-        let windows = EnergyVad::default().detect_speech(&samples).unwrap();
-        assert_eq!(windows.len(), 1);
-        assert!(windows[0].start >= 7_500 && windows[0].start <= 8_500);
+        let windows = vad.detect_speech(&samples).unwrap();
+        assert_eq!(
+            windows,
+            vec![SpeechWindow {
+                start: 0,
+                end: samples.len()
+            }]
+        );
+    }
+
+    #[test]
+    fn whisper_cli_args_include_silero_vad_when_configured() {
+        let wav = Path::new("/tmp/clip.wav");
+        let base = WhisperCliTranscriber::new("models/ggml-large-v3-turbo.bin");
+        let args: Vec<String> = base
+            .build_args(wav)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--suppress-nst".to_string()));
+        assert!(!args.contains(&"--vad".to_string()));
+
+        let with_vad = base.with_vad_model(Some(PathBuf::from("models/ggml-silero-v6.2.0.bin")));
+        let vad_args: Vec<String> = with_vad
+            .build_args(wav)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(vad_args.contains(&"--vad".to_string()));
+        assert!(vad_args.contains(&"-vm".to_string()));
+        assert!(vad_args.contains(&"models/ggml-silero-v6.2.0.bin".to_string()));
+        assert!(vad_args.contains(&"--vad-min-silence-duration-ms".to_string()));
+        assert!(vad_args.contains(&"800".to_string()));
+        assert!(vad_args.contains(&"--vad-speech-pad-ms".to_string()));
+        assert!(vad_args.contains(&"300".to_string()));
     }
 
     #[test]
@@ -381,7 +414,7 @@ mod tests {
         let mut registry = store.load_registry().unwrap();
 
         let processor = PipelineProcessor::new(
-            EnergyVad::default(),
+            WholeClipVad::default(),
             FakeTranscriber("Hola Daniela"),
             FakeEmbedder(vec![1.0, 0.0, 0.0]),
         );
@@ -405,7 +438,7 @@ mod tests {
         let mut store = SqliteStore::open_in_memory().unwrap();
         let mut registry = store.load_registry().unwrap();
         let processor = PipelineProcessor::new(
-            EnergyVad::default(),
+            WholeClipVad::default(),
             FakeTranscriber("ignored"),
             FakeEmbedder(vec![1.0, 0.0, 0.0]),
         );
@@ -439,7 +472,7 @@ mod tests {
         let mut store = SqliteStore::open_in_memory().unwrap();
         let mut registry = store.load_registry().unwrap();
         let failing = PipelineProcessor::new(
-            EnergyVad::default(),
+            WholeClipVad::default(),
             FailingTranscriber,
             FakeEmbedder(vec![1.0, 0.0, 0.0]),
         );
@@ -452,7 +485,7 @@ mod tests {
         assert!(registry.segments().is_empty());
 
         let working = PipelineProcessor::new(
-            EnergyVad::default(),
+            WholeClipVad::default(),
             FakeTranscriber("Recovered"),
             FakeEmbedder(vec![1.0, 0.0, 0.0]),
         );
