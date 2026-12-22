@@ -156,6 +156,38 @@ impl SpeakerRegistry {
         Some((cluster.label(), seg.suggested_name.as_deref()))
     }
 
+    /// Reconstructs a registry from persisted clusters and segments.
+    pub fn from_state(
+        clusters: Vec<SpeakerCluster>,
+        segments: Vec<TranscriptSegment>,
+        match_threshold: f32,
+        suggestion_threshold: f32,
+    ) -> Self {
+        let max_unknown = clusters
+            .iter()
+            .filter_map(|c| c.id.strip_prefix("Unknown #")?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0);
+
+        Self {
+            match_threshold,
+            suggestion_threshold,
+            next_unknown_index: max_unknown + 1,
+            clusters,
+            segments,
+        }
+    }
+
+    /// Returns all known and unknown speaker clusters.
+    pub fn clusters(&self) -> &[SpeakerCluster] {
+        &self.clusters
+    }
+
+    /// Returns all ingested transcript segments in insertion order.
+    pub fn segments(&self) -> &[TranscriptSegment] {
+        &self.segments
+    }
+
     fn create_unknown_cluster(&mut self, embedding: Embedding) -> String {
         let id = format!("Unknown #{}", self.next_unknown_index);
         self.next_unknown_index += 1;

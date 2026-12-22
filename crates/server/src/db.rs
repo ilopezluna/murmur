@@ -1,0 +1,367 @@
+//! SQLite persistence for speaker clusters, transcript segments, and clip retention metadata.
+
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use murmur_core::retention::{ClipRecord, DEFAULT_RETENTION_DAYS, RetentionPolicy};
+use murmur_core::speaker::{
+    DEFAULT_MATCH_THRESHOLD, DEFAULT_SUGGESTION_THRESHOLD, Embedding, SpeakerCluster, SpeakerError,
+    SpeakerRegistry, TranscriptSegment,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum DbError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+    #[error("invalid timestamp stored in database: {0}")]
+    InvalidTimestamp(String),
+    #[error("domain error: {0}")]
+    Domain(#[from] SpeakerError),
+}
+
+/// Authoritative SQLite store backing `murmur-server`.
+pub struct SqliteStore {
+    conn: Connection,
+}
+
+impl SqliteStore {
+    /// Opens (or creates) a SQLite database at `path` and applies schema migrations.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
+        let conn = Connection::open(path)?;
+        let store = Self { conn };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    /// Opens an isolated in-memory database for deterministic tests.
+    pub fn open_in_memory() -> Result<Self, DbError> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self { conn };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    fn migrate(&self) -> Result<(), DbError> {
+        self.conn.execute_batch(
+            "
+            PRAGMA foreign_keys = ON;
+            PRAGMA journal_mode = WAL;
+
+            CREATE TABLE IF NOT EXISTS speakers (
+                id TEXT PRIMARY KEY,
+                display_name TEXT,
+                centroid_json TEXT NOT NULL,
+                sample_count INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS audio_clips (
+                id TEXT PRIMARY KEY,
+                file_path TEXT NOT NULL,
+                recorded_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS segments (
+                id INTEGER PRIMARY KEY,
+                cluster_id TEXT NOT NULL REFERENCES speakers(id),
+                text TEXT NOT NULL,
+                suggested_name TEXT,
+                clip_id TEXT REFERENCES audio_clips(id) ON DELETE SET NULL,
+                recorded_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    /// Reconstructs the authoritative `SpeakerRegistry` from persisted clusters and segments.
+    pub fn load_registry(&self) -> Result<SpeakerRegistry, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, display_name, centroid_json, sample_count FROM speakers ORDER BY rowid ASC",
+        )?;
+        let clusters = stmt
+            .query_map([], |row| {
+                let id: String = row.get(0)?;
+                let display_name: Option<String> = row.get(1)?;
+                let centroid_json: String = row.get(2)?;
+                let sample_count: i64 = row.get(3)?;
+                Ok((id, display_name, centroid_json, sample_count))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(|(id, display_name, centroid_json, sample_count)| {
+                let centroid: Embedding = serde_json::from_str(&centroid_json)?;
+                Ok(SpeakerCluster {
+                    id,
+                    display_name,
+                    centroid,
+                    sample_count: sample_count.max(0) as usize,
+                })
+            })
+            .collect::<Result<Vec<_>, DbError>>()?;
+
+        let mut seg_stmt = self.conn.prepare(
+            "SELECT id, cluster_id, text, suggested_name FROM segments ORDER BY id ASC",
+        )?;
+        let segments = seg_stmt
+            .query_map([], |row| {
+                let id: i64 = row.get(0)?;
+                Ok(TranscriptSegment {
+                    id: id as usize,
+                    cluster_id: row.get(1)?,
+                    text: row.get(2)?,
+                    suggested_name: row.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(SpeakerRegistry::from_state(
+            clusters,
+            segments,
+            DEFAULT_MATCH_THRESHOLD,
+            DEFAULT_SUGGESTION_THRESHOLD,
+        ))
+    }
+
+    /// Ingests a speech segment through `registry` and persists the updated cluster and segment.
+    pub fn record_segment(
+        &mut self,
+        registry: &mut SpeakerRegistry,
+        text: impl Into<String>,
+        embedding: Embedding,
+        clip_id: Option<&str>,
+        recorded_at: DateTime<Utc>,
+    ) -> Result<TranscriptSegment, DbError> {
+        let segment = registry.ingest_segment(text, embedding)?.clone();
+        let cluster = registry
+            .clusters()
+            .iter()
+            .find(|c| c.id == segment.cluster_id)
+            .expect("cluster must exist after ingest");
+        let centroid_json = serde_json::to_string(&cluster.centroid)?;
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO speakers (id, display_name, centroid_json, sample_count)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               display_name = excluded.display_name,
+               centroid_json = excluded.centroid_json,
+               sample_count = excluded.sample_count",
+            params![
+                cluster.id,
+                cluster.display_name,
+                centroid_json,
+                cluster.sample_count as i64
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO segments (id, cluster_id, text, suggested_name, clip_id, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                segment.id as i64,
+                segment.cluster_id,
+                segment.text,
+                segment.suggested_name,
+                clip_id,
+                recorded_at.to_rfc3339()
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(segment)
+    }
+
+    /// Persists a user-assigned speaker name for a cluster (e.g., `Unknown #1` -> `Daniela`).
+    pub fn label_cluster(
+        &mut self,
+        registry: &mut SpeakerRegistry,
+        cluster_id: &str,
+        name: impl Into<String>,
+    ) -> Result<(), DbError> {
+        let name = name.into();
+        registry.label_cluster(cluster_id, &name)?;
+        self.conn.execute(
+            "UPDATE speakers SET display_name = ?1 WHERE id = ?2",
+            params![name.trim(), cluster_id],
+        )?;
+        Ok(())
+    }
+
+    /// Stores metadata for an uploaded audio clip.
+    pub fn save_clip(
+        &self,
+        id: &str,
+        file_path: &str,
+        recorded_at: DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO audio_clips (id, file_path, recorded_at) VALUES (?1, ?2, ?3)",
+            params![id, file_path, recorded_at.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Lists all stored audio clips for retention evaluation.
+    pub fn list_clips(&self) -> Result<Vec<ClipRecord>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, recorded_at FROM audio_clips ORDER BY recorded_at ASC")?;
+        let rows = stmt
+            .query_map([], |row| {
+                let id: String = row.get(0)?;
+                let recorded_at: String = row.get(1)?;
+                Ok((id, recorded_at))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        rows.into_iter()
+            .map(|(id, raw)| {
+                let recorded_at = DateTime::parse_from_rfc3339(&raw)
+                    .map_err(|_| DbError::InvalidTimestamp(raw))?
+                    .with_timezone(&Utc);
+                Ok(ClipRecord { id, recorded_at })
+            })
+            .collect()
+    }
+
+    /// Deletes expired clip records and returns their file paths for disk cleanup.
+    pub fn purge_clips(&mut self, clip_ids: &[String]) -> Result<Vec<String>, DbError> {
+        let tx = self.conn.transaction()?;
+        let mut paths = Vec::with_capacity(clip_ids.len());
+        for id in clip_ids {
+            let path: Option<String> = tx
+                .query_row(
+                    "SELECT file_path FROM audio_clips WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(p) = path {
+                tx.execute("DELETE FROM audio_clips WHERE id = ?1", params![id])?;
+                paths.push(p);
+            }
+        }
+        tx.commit()?;
+        Ok(paths)
+    }
+
+    /// Reads the persisted audio retention policy (defaults to enabled, 30 days).
+    pub fn retention_policy(&self) -> Result<RetentionPolicy, DbError> {
+        let enabled: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'retention_enabled'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let days: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'retention_days'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        Ok(RetentionPolicy {
+            enabled: enabled.map(|v| v == "true").unwrap_or(true),
+            max_age_days: days
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(DEFAULT_RETENTION_DAYS),
+        })
+    }
+
+    /// Persists the user's audio retention preference.
+    pub fn set_retention_policy(&self, policy: &RetentionPolicy) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('retention_enabled', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![if policy.enabled { "true" } else { "false" }],
+        )?;
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('retention_days', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![policy.max_age_days.to_string()],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+
+    use super::*;
+
+    #[test]
+    fn persists_clusters_segments_and_retroactive_labels() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let mut registry = store.load_registry().unwrap();
+        let now = Utc::now();
+
+        store
+            .record_segment(&mut registry, "Bon dia", vec![1.0, 0.0, 0.0], None, now)
+            .unwrap();
+        store
+            .record_segment(&mut registry, "Com va?", vec![0.96, 0.28, 0.0], None, now)
+            .unwrap();
+        store
+            .label_cluster(&mut registry, "Unknown #1", "Daniela")
+            .unwrap();
+
+        let reloaded = store.load_registry().unwrap();
+        assert_eq!(reloaded.segment_attribution(1), Some(("Daniela", None)));
+        assert_eq!(reloaded.segment_attribution(2), Some(("Daniela", None)));
+    }
+
+    #[test]
+    fn evaluates_and_purges_expired_clips() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        store
+            .save_clip("c-old", "/tmp/old.opus", now - Duration::days(31))
+            .unwrap();
+        store
+            .save_clip("c-new", "/tmp/new.opus", now - Duration::days(2))
+            .unwrap();
+
+        let policy = store.retention_policy().unwrap();
+        assert!(policy.enabled);
+        assert_eq!(policy.max_age_days, 30);
+
+        let clips = store.list_clips().unwrap();
+        let eval = policy.evaluate(&clips, now);
+        assert_eq!(eval.expired_ids, vec!["c-old"]);
+        assert_eq!(eval.retained_ids, vec!["c-new"]);
+
+        let purged = store.purge_clips(&eval.expired_ids).unwrap();
+        assert_eq!(purged, vec!["/tmp/old.opus"]);
+        assert_eq!(store.list_clips().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn retention_policy_can_be_disabled() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .set_retention_policy(&RetentionPolicy {
+                enabled: false,
+                max_age_days: 30,
+            })
+            .unwrap();
+
+        let loaded = store.retention_policy().unwrap();
+        assert!(!loaded.enabled);
+        assert!(loaded.should_delete_immediately());
+    }
+}
