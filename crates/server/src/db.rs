@@ -23,6 +23,17 @@ pub enum DbError {
     Domain(#[from] SpeakerError),
 }
 
+/// Timeline row returned by SQLite queries with resolved speaker attribution.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TimelineEntry {
+    pub id: usize,
+    pub cluster_id: String,
+    pub speaker_label: String,
+    pub suggested_name: Option<String>,
+    pub text: String,
+    pub recorded_at: String,
+}
+
 /// Authoritative SQLite store backing `murmur-server`.
 pub struct SqliteStore {
     conn: Connection,
@@ -262,6 +273,32 @@ impl SqliteStore {
         }
         tx.commit()?;
         Ok(targets)
+    }
+
+    /// Queries all transcript segments in chronological order, resolving speaker display names.
+    pub fn list_timeline(&self, speaker_filter: Option<&str>) -> Result<Vec<TimelineEntry>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seg.id, seg.cluster_id, COALESCE(spk.display_name, seg.cluster_id) AS speaker_label,
+                    seg.suggested_name, seg.text, seg.recorded_at
+             FROM segments seg
+             JOIN speakers spk ON spk.id = seg.cluster_id
+             WHERE (?1 IS NULL OR COALESCE(spk.display_name, seg.cluster_id) = ?1)
+             ORDER BY seg.recorded_at ASC, seg.id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![speaker_filter], |row| {
+                let id: i64 = row.get(0)?;
+                Ok(TimelineEntry {
+                    id: id as usize,
+                    cluster_id: row.get(1)?,
+                    speaker_label: row.get(2)?,
+                    suggested_name: row.get(3)?,
+                    text: row.get(4)?,
+                    recorded_at: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Lists clips marked `pending_deletion = 1` whose files still need to be removed from disk.
