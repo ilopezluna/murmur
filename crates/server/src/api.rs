@@ -14,6 +14,7 @@ use chrono::{DateTime, Utc};
 use murmur_core::retention::{DEFAULT_RETENTION_DAYS, RetentionPolicy};
 use murmur_core::speaker::{SpeakerError, SpeakerRegistry};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::db::{DbError, SqliteStore, TimelineEntry};
 use crate::pipeline::{
@@ -25,6 +26,7 @@ pub struct AppState<V, T, E> {
     pub store: Mutex<SqliteStore>,
     pub registry: Mutex<SpeakerRegistry>,
     pub processor: Arc<PipelineProcessor<V, T, E>>,
+    pub extraction_semaphore: Arc<Semaphore>,
     pub clips_dir: PathBuf,
     pub api_token: String,
 }
@@ -147,12 +149,15 @@ async fn health() -> Json<HealthResponse> {
 fn validate_clip_id(raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.contains("..")
+        || trimmed.starts_with('.')
         || !trimmed
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
     {
         return Err(ApiError::BadRequest(
-            "x-clip-id must contain only ASCII alphanumeric characters, '-', or '_'".to_string(),
+            "x-clip-id must be 1..=128 ASCII chars ([A-Za-z0-9._-]) without '..'".to_string(),
         ));
     }
     Ok(trimmed.to_string())
@@ -205,12 +210,18 @@ where
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     std::fs::write(temp_file.path(), &body).map_err(|e| ApiError::Internal(e.to_string()))?;
 
-    // Run decoding, VAD, Whisper, and embedding outside all shared locks on a blocking worker.
+    // Serialize heavy Whisper/embedding extraction (1 at a time) without holding DB/registry locks.
+    let _permit = state
+        .extraction_semaphore
+        .acquire()
+        .await
+        .map_err(|_| ApiError::Internal("extraction semaphore closed".to_string()))?;
     let processor = state.processor.clone();
     let temp_path = temp_file.path().to_path_buf();
     let items = tokio::task::spawn_blocking(move || processor.extract_segments(&temp_path))
         .await
         .map_err(|e| ApiError::Internal(format!("pipeline worker panicked: {e}")))??;
+    drop(_permit);
 
     if items.is_empty() {
         return Ok((StatusCode::CREATED, Json(Vec::new())));
@@ -228,6 +239,13 @@ where
     let keep_audio = !policy.should_delete_immediately();
     let final_path = state.clips_dir.join(format!("{clip_id}.wav"));
 
+    // Place the audio file before committing SQLite so failed file placement leaves zero DB changes.
+    if keep_audio {
+        temp_file
+            .persist(&final_path)
+            .map_err(|err| ApiError::Internal(format!("failed to persist clip: {}", err.error)))?;
+    }
+
     let mut registry = state
         .registry
         .lock()
@@ -240,15 +258,21 @@ where
     };
     let clip_tuple = clip_meta.as_ref().map(|(id, p)| (*id, p.as_str()));
 
-    let segments = store.record_clip_batch(&mut registry, clip_tuple, &items, recorded_at)?;
-
-    if keep_audio {
-        if let Err(err) = temp_file.persist(&final_path) {
-            // Roll back clip record if persisting the file fails so disk and DB stay consistent.
-            let _ = store.confirm_clip_deleted(&clip_id);
-            return Err(ApiError::Internal(format!("failed to persist clip: {}", err.error)));
+    let segments = match store.record_clip_batch(
+        &mut registry,
+        Some(&clip_id),
+        clip_tuple,
+        &items,
+        recorded_at,
+    ) {
+        Ok(segs) => segs,
+        Err(err) => {
+            if keep_audio {
+                let _ = std::fs::remove_file(&final_path);
+            }
+            return Err(err.into());
         }
-    }
+    };
 
     let entries = segments
         .into_iter()
@@ -386,6 +410,7 @@ mod tests {
                 TestTranscriber,
                 TestEmbedder,
             )),
+            extraction_semaphore: Arc::new(Semaphore::new(1)),
             clips_dir,
             api_token: TEST_TOKEN.to_string(),
         })
@@ -428,12 +453,12 @@ mod tests {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         assert!(!clips_dir.join("bad-clip.wav").exists());
 
-        // Valid upload succeeds, then duplicate clip_id returns 409 Conflict without overwriting.
+        // Valid upload with Android-style timestamped clip_id succeeds, then duplicate returns 409 Conflict.
         let ok_req = Request::builder()
             .method("POST")
             .uri("/api/clips")
             .header("authorization", format!("Bearer {TEST_TOKEN}"))
-            .header("x-clip-id", "clip-1")
+            .header("x-clip-id", "2026-12-22T10-50-00.123456Z_abc")
             .body(Body::from(make_wav_bytes()))
             .unwrap();
         let res = app.clone().oneshot(ok_req).await.unwrap();
@@ -443,11 +468,39 @@ mod tests {
             .method("POST")
             .uri("/api/clips")
             .header("authorization", format!("Bearer {TEST_TOKEN}"))
-            .header("x-clip-id", "clip-1")
+            .header("x-clip-id", "2026-12-22T10-50-00.123456Z_abc")
             .body(Body::from(make_wav_bytes()))
             .unwrap();
-        let res = app.oneshot(dup_req).await.unwrap();
+        let res = app.clone().oneshot(dup_req).await.unwrap();
         assert_eq!(res.status(), StatusCode::CONFLICT);
+
+        // Duplicate detection persists even when retention is disabled (no audio_clips row).
+        let ret_req = Request::builder()
+            .method("PUT")
+            .uri("/api/settings/retention")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"enabled":false,"max_age_days":30}"#))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(ret_req).await.unwrap().status(), StatusCode::OK);
+
+        let no_ret_req = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "clip-no-ret")
+            .body(Body::from(make_wav_bytes()))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(no_ret_req).await.unwrap().status(), StatusCode::CREATED);
+
+        let retry_no_ret = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "clip-no-ret")
+            .body(Body::from(make_wav_bytes()))
+            .unwrap();
+        assert_eq!(app.oneshot(retry_no_ret).await.unwrap().status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]

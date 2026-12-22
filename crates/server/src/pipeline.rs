@@ -293,7 +293,8 @@ where
         };
         let clip_tuple = clip_ref.as_ref().map(|(id, path)| (*id, path.as_str()));
 
-        let recorded_segments = store.record_clip_batch(registry, clip_tuple, &items, recorded_at)?;
+        let recorded_segments =
+            store.record_clip_batch(registry, Some(clip_id), clip_tuple, &items, recorded_at)?;
         Ok(recorded_segments)
     }
 }

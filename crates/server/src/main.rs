@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use murmur_core::speaker::Embedding;
+use tokio::sync::Semaphore;
 
 use crate::api::AppState;
 use crate::db::SqliteStore;
@@ -44,7 +45,9 @@ async fn main() {
     );
 
     let mut store = SqliteStore::open(data_dir.join("murmur.db")).expect("failed to open sqlite db");
-    let _ = store.run_retention_cleanup(Utc::now());
+    if let Err(err) = store.run_retention_cleanup(Utc::now()) {
+        eprintln!("warning: startup retention cleanup failed: {err}");
+    }
     let registry = store.load_registry().expect("failed to load registry");
 
     let state = Arc::new(AppState {
@@ -55,6 +58,7 @@ async fn main() {
             WhisperCliTranscriber::new(model_path),
             FallbackEmbedder,
         )),
+        extraction_semaphore: Arc::new(Semaphore::new(1)),
         clips_dir: data_dir.join("clips"),
         api_token,
     });
@@ -65,8 +69,10 @@ async fn main() {
         interval.tick().await; // skip immediate tick (already ran at startup)
         loop {
             interval.tick().await;
-            if let Ok(mut guard) = cleanup_state.store.lock() {
-                let _ = guard.run_retention_cleanup(Utc::now());
+            if let Ok(mut guard) = cleanup_state.store.lock()
+                && let Err(err) = guard.run_retention_cleanup(Utc::now())
+            {
+                eprintln!("warning: periodic retention cleanup failed: {err}");
             }
         }
     });

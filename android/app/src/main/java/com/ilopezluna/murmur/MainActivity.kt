@@ -65,7 +65,7 @@ private fun MurmurApp() {
     val api = remember { MurmurApiClient() }
     val prefs = remember { context.getSharedPreferences("murmur_prefs", 0) }
 
-    var serverUrl by remember { mutableStateOf(prefs.getString("server_url", "http://192.168.1.100:8787") ?: "") }
+    var serverUrl by remember { mutableStateOf(prefs.getString("server_url", "https://your-mac.ts.net") ?: "") }
     var apiToken by remember { mutableStateOf(prefs.getString("api_token", "") ?: "") }
     var capturing by remember { mutableStateOf(CaptureService.isCapturing.get()) }
     var retentionEnabled by remember { mutableStateOf(true) }

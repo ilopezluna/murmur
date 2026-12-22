@@ -85,6 +85,11 @@ impl SqliteStore {
                 recorded_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS processed_clips (
+                clip_id TEXT PRIMARY KEY,
+                processed_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -143,12 +148,12 @@ impl SqliteStore {
         ))
     }
 
-    /// Returns `true` if a clip with `clip_id` has already been recorded.
+    /// Returns `true` if a clip with `clip_id` has already been processed (even if audio was deleted).
     pub fn clip_exists(&self, clip_id: &str) -> Result<bool, DbError> {
         let found: Option<i64> = self
             .conn
             .query_row(
-                "SELECT 1 FROM audio_clips WHERE id = ?1",
+                "SELECT 1 FROM processed_clips WHERE clip_id = ?1",
                 params![clip_id],
                 |row| row.get(0),
             )
@@ -156,17 +161,25 @@ impl SqliteStore {
         Ok(found.is_some())
     }
 
-    /// Atomically persists an optional clip record, all touched speaker clusters, and all
-    /// segments from a single clip in one SQLite transaction.
+    /// Atomically persists processed clip ID, optional audio clip metadata, all touched
+    /// speaker clusters, and all segments from a single clip in one SQLite transaction.
     pub fn record_clip_batch(
         &mut self,
         registry: &mut SpeakerRegistry,
+        processed_clip_id: Option<&str>,
         clip: Option<(&str, &str)>,
         items: &[(String, Embedding)],
         recorded_at: DateTime<Utc>,
     ) -> Result<Vec<TranscriptSegment>, DbError> {
         let batch = registry.plan_batch(items)?;
         let tx = self.conn.transaction()?;
+
+        if let Some(id) = processed_clip_id {
+            tx.execute(
+                "INSERT INTO processed_clips (clip_id, processed_at) VALUES (?1, ?2)",
+                params![id, recorded_at.to_rfc3339()],
+            )?;
+        }
 
         if let Some((clip_id, file_path)) = clip {
             tx.execute(
@@ -467,7 +480,10 @@ fn remove_file_if_exists(path: &Path) -> bool {
     match std::fs::remove_file(path) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => false,
+        Err(e) => {
+            eprintln!("warning: failed to remove expired clip {}: {e}", path.display());
+            false
+        }
     }
 }
 

@@ -10,8 +10,7 @@
     <application
         android:allowBackup="false"
         android:label="murmur"
-        android:supportsRtl="true"
-        android:usesCleartextTraffic="true">
+        android:supportsRtl="true">
 
         <activity
             android:name=".MainActivity"
