@@ -305,23 +305,114 @@ impl Transcriber for WhisperCliTranscriber {
     }
 }
 
-/// Normalizes a Whisper language name or ISO-639-1 code (e.g. `"catalan"` -> `"ca"`,
-/// `"spanish"` -> `"es"`, `"english"` -> `"en"`) so `whisper-server`'s `verbose_json`
+/// Normalizes any Whisper language name or ISO-639-1 code (e.g. `"catalan"` -> `"ca"`,
+/// `"dutch"` -> `"nl"`, `"spanish"` -> `"es"`) so `whisper-server`'s `verbose_json`
 /// `language` field matches `MURMUR_WHISPER_LANGUAGES` codes.
 pub fn normalize_whisper_language(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "catalan" | "valencian" => "ca".to_string(),
-        "spanish" | "castilian" => "es".to_string(),
-        "english" => "en".to_string(),
-        "french" => "fr".to_string(),
-        "portuguese" => "pt".to_string(),
-        "italian" => "it".to_string(),
-        "german" => "de".to_string(),
-        "galician" => "gl".to_string(),
-        "occitan" => "oc".to_string(),
-        "basque" => "eu".to_string(),
-        other => other.to_string(),
+        "english" => "en",
+        "chinese" => "zh",
+        "german" => "de",
+        "spanish" | "castilian" => "es",
+        "russian" => "ru",
+        "korean" => "ko",
+        "french" => "fr",
+        "japanese" => "ja",
+        "portuguese" => "pt",
+        "turkish" => "tr",
+        "polish" => "pl",
+        "catalan" | "valencian" => "ca",
+        "dutch" | "flemish" => "nl",
+        "arabic" => "ar",
+        "swedish" => "sv",
+        "italian" => "it",
+        "indonesian" => "id",
+        "hindi" => "hi",
+        "finnish" => "fi",
+        "vietnamese" => "vi",
+        "hebrew" => "he",
+        "ukrainian" => "uk",
+        "greek" => "el",
+        "malay" => "ms",
+        "czech" => "cs",
+        "romanian" | "moldavian" | "moldovan" => "ro",
+        "danish" => "da",
+        "hungarian" => "hu",
+        "tamil" => "ta",
+        "norwegian" => "no",
+        "thai" => "th",
+        "urdu" => "ur",
+        "croatian" => "hr",
+        "bulgarian" => "bg",
+        "lithuanian" => "lt",
+        "latin" => "la",
+        "maori" => "mi",
+        "malayalam" => "ml",
+        "welsh" => "cy",
+        "slovak" => "sk",
+        "telugu" => "te",
+        "persian" => "fa",
+        "latvian" => "lv",
+        "bengali" => "bn",
+        "serbian" => "sr",
+        "azerbaijani" => "az",
+        "slovenian" => "sl",
+        "kannada" => "kn",
+        "estonian" => "et",
+        "macedonian" => "mk",
+        "breton" => "br",
+        "basque" => "eu",
+        "icelandic" => "is",
+        "armenian" => "hy",
+        "nepali" => "ne",
+        "mongolian" => "mn",
+        "bosnian" => "bs",
+        "kazakh" => "kk",
+        "albanian" => "sq",
+        "swahili" => "sw",
+        "galician" => "gl",
+        "marathi" => "mr",
+        "punjabi" | "panjabi" => "pa",
+        "sinhala" | "sinhalese" => "si",
+        "khmer" => "km",
+        "shona" => "sn",
+        "yoruba" => "yo",
+        "somali" => "so",
+        "afrikaans" => "af",
+        "occitan" => "oc",
+        "georgian" => "ka",
+        "belarusian" => "be",
+        "tajik" => "tg",
+        "sindhi" => "sd",
+        "gujarati" => "gu",
+        "amharic" => "am",
+        "yiddish" => "yi",
+        "lao" => "lo",
+        "uzbek" => "uz",
+        "faroese" => "fo",
+        "haitian creole" | "haitian" => "ht",
+        "pashto" | "pushto" => "ps",
+        "turkmen" => "tk",
+        "nynorsk" => "nn",
+        "maltese" => "mt",
+        "sanskrit" => "sa",
+        "luxembourgish" | "letzeburgesch" => "lb",
+        "myanmar" | "burmese" => "my",
+        "tibetan" => "bo",
+        "tagalog" => "tl",
+        "malagasy" => "mg",
+        "assamese" => "as",
+        "tatar" => "tt",
+        "hawaiian" => "haw",
+        "lingala" => "ln",
+        "hausa" => "ha",
+        "bashkir" => "ba",
+        "javanese" => "jw",
+        "sundanese" => "su",
+        "cantonese" => "yue",
+        other => other,
     }
+    .to_string()
 }
 
 /// Encodes normalized `[-1.0, 1.0]` 16 kHz mono PCM samples into in-memory 16-bit WAV bytes.
@@ -346,7 +437,6 @@ fn encode_wav_16khz_mono(pcm_16khz: &[f32]) -> Result<Vec<u8>, PipelineError> {
 
 #[derive(Debug, Deserialize)]
 struct WhisperServerResponse {
-    #[serde(default)]
     text: String,
     #[serde(default)]
     language: Option<String>,
@@ -786,8 +876,18 @@ mod tests {
         assert_eq!(normalize_whisper_language("Catalan"), "ca");
         assert_eq!(normalize_whisper_language("spanish"), "es");
         assert_eq!(normalize_whisper_language("ENGLISH"), "en");
+        assert_eq!(normalize_whisper_language("dutch"), "nl");
+        assert_eq!(normalize_whisper_language("Cantonese"), "yue");
         assert_eq!(normalize_whisper_language("ca"), "ca");
         assert_eq!(normalize_whisper_language("French"), "fr");
+    }
+
+    #[test]
+    fn whisper_server_response_requires_text_field() {
+        assert!(serde_json::from_str::<WhisperServerResponse>("{}").is_err());
+        let ok: WhisperServerResponse =
+            serde_json::from_str(r#"{"text":"Bon dia","language":"catalan"}"#).unwrap();
+        assert_eq!(ok.text, "Bon dia");
     }
 
     #[test]

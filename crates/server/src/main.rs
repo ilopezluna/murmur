@@ -45,8 +45,7 @@ impl SpeakerEmbedder for FallbackEmbedder {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let data_dir = PathBuf::from(std::env::var("MURMUR_DATA_DIR").unwrap_or_else(|_| "data".into()));
     std::fs::create_dir_all(&data_dir).expect("failed to create data directory");
 
@@ -76,6 +75,8 @@ async fn main() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    // Build transcriber (including reqwest::blocking::Client) outside the Tokio runtime so
+    // its internal runtime never panics on construction or drop.
     let transcriber = match whisper_server_url {
         Some(url) => ServerTranscriber::Http(
             WhisperServerTranscriber::new(url)
@@ -110,24 +111,27 @@ async fn main() {
         api_token,
     });
 
-    let cleanup_state = state.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(3600));
-        interval.tick().await; // skip immediate tick (already ran at startup)
-        loop {
-            interval.tick().await;
-            if let Ok(mut guard) = cleanup_state.store.lock()
-                && let Err(err) = guard.run_retention_cleanup(Utc::now())
-            {
-                eprintln!("warning: periodic retention cleanup failed: {err}");
+    let runtime = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+    runtime.block_on(async move {
+        let cleanup_state = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(3600));
+            interval.tick().await; // skip immediate tick (already ran at startup)
+            loop {
+                interval.tick().await;
+                if let Ok(mut guard) = cleanup_state.store.lock()
+                    && let Err(err) = guard.run_retention_cleanup(Utc::now())
+                {
+                    eprintln!("warning: periodic retention cleanup failed: {err}");
+                }
             }
-        }
-    });
+        });
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:8787")
-        .await
-        .expect("failed to bind port 8787");
-    axum::serve(listener, api::router(state))
-        .await
-        .expect("server exited with error");
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:8787")
+            .await
+            .expect("failed to bind port 8787");
+        axum::serve(listener, api::router(state))
+            .await
+            .expect("server exited with error");
+    });
 }
