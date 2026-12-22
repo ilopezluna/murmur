@@ -25,15 +25,17 @@ import com.konovalov.vad.silero.config.SampleRate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * User-togglable foreground service for always-on speech capture with local VAD.
@@ -41,12 +43,6 @@ import java.util.concurrent.atomic.AtomicLong
 class CaptureService : Service() {
     private val running = AtomicBoolean(false)
     private var workerThread: Thread? = null
-    private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val apiClient = MurmurApiClient()
-    private val syncInProgress = AtomicBoolean(false)
-    private val syncRequestedAgain = AtomicBoolean(false)
-    private val consecutiveSyncFailures = AtomicInteger(0)
-    private val nextSyncAllowedAtMs = AtomicLong(0L)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -80,7 +76,6 @@ class CaptureService : Service() {
         isCapturing.set(false)
         workerThread?.interrupt()
         workerThread = null
-        syncScope.cancel()
         super.onDestroy()
     }
 
@@ -134,54 +129,7 @@ class CaptureService : Service() {
         val file = File(clipsDir, "${timestamp}_${UUID.randomUUID()}.wav")
         WavWriter.writePcm16(file, samples)
         refreshPendingCount(clipsDir)
-        triggerAutoSync(clipsDir)
-    }
-
-    private fun triggerAutoSync(clipsDir: File) {
-        val now = System.currentTimeMillis()
-        if (now < nextSyncAllowedAtMs.get()) return
-
-        if (!syncInProgress.compareAndSet(false, true)) {
-            syncRequestedAgain.set(true)
-            return
-        }
-
-        syncScope.launch {
-            try {
-                do {
-                    syncRequestedAgain.set(false)
-                    val prefs = getSharedPreferences("murmur_prefs", 0)
-                    val serverUrl = prefs.getString("server_url", "")?.trim().orEmpty()
-                    val apiToken = prefs.getString("api_token", "")?.trim().orEmpty()
-                    if (serverUrl.isEmpty() || apiToken.isEmpty()) break
-
-                    val files = clipsDir.listFiles { f -> f.isFile && f.extension == "wav" }
-                        ?.sortedBy { it.name }
-                        ?: emptyList()
-                    var failed = false
-                    for (file in files) {
-                        val result = apiClient.uploadClip(serverUrl, apiToken, file)
-                        if (result.isSuccess) {
-                            consecutiveSyncFailures.set(0)
-                            nextSyncAllowedAtMs.set(0L)
-                            refreshPendingCount(clipsDir)
-                            syncEvents.value = syncEvents.value + 1
-                        } else {
-                            val failures = consecutiveSyncFailures.incrementAndGet()
-                            nextSyncAllowedAtMs.set(
-                                System.currentTimeMillis() + computeBackoffMs(failures),
-                            )
-                            failed = true
-                            break
-                        }
-                    }
-                    if (failed) break
-                } while (syncRequestedAgain.get())
-            } finally {
-                syncInProgress.set(false)
-                refreshPendingCount(clipsDir)
-            }
-        }
+        requestAutoSync(applicationContext)
     }
 
     private fun ensureNotificationChannel() {
@@ -228,7 +176,88 @@ class CaptureService : Service() {
         val syncEvents = MutableStateFlow(0)
         val pendingClipCount = MutableStateFlow(0)
 
+        // Process-scoped sync coordinator so final clips flushed during onDestroy() still upload,
+        // Channel.CONFLATED guarantees no clip signal is lost, and syncMutex prevents duplicate
+        // uploads when manual Sync overlaps with automatic background uploads.
+        private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val syncSignals = Channel<Unit>(Channel.CONFLATED)
+        private val syncWorkerStarted = AtomicBoolean(false)
+        private val syncMutex = Mutex()
+        private val consecutiveSyncFailures = AtomicInteger(0)
+        private val autoSyncApiClient = MurmurApiClient()
+
         fun pendingClipsDir(context: Context): File = File(context.filesDir, "pending_clips")
+
+        fun requestAutoSync(context: Context) {
+            val appContext = context.applicationContext
+            if (syncWorkerStarted.compareAndSet(false, true)) {
+                syncScope.launch {
+                    for (signal in syncSignals) {
+                        drainWithBackoff(appContext)
+                    }
+                }
+            }
+            syncSignals.trySend(Unit)
+        }
+
+        suspend fun syncNow(
+            context: Context,
+            api: MurmurApiClient,
+            serverUrl: String,
+            apiToken: String,
+        ): Result<Int> {
+            val clipsDir = pendingClipsDir(context)
+            return syncMutex.withLock {
+                val result = api.syncPendingClips(serverUrl, apiToken, clipsDir)
+                if (result.isSuccess) {
+                    consecutiveSyncFailures.set(0)
+                }
+                refreshPendingCount(clipsDir)
+                result
+            }
+        }
+
+        private suspend fun drainWithBackoff(appContext: Context) {
+            val clipsDir = pendingClipsDir(appContext)
+            while (true) {
+                val prefs = appContext.getSharedPreferences("murmur_prefs", 0)
+                val serverUrl = prefs.getString("server_url", "")?.trim().orEmpty()
+                val apiToken = prefs.getString("api_token", "")?.trim().orEmpty()
+                if (serverUrl.isEmpty() || apiToken.isEmpty()) return
+
+                var backoffMs = 0L
+                val hasMoreWork = syncMutex.withLock {
+                    val files = clipsDir.listFiles { f -> f.isFile && f.extension == "wav" }
+                        ?.sortedBy { it.name }
+                        ?: emptyList()
+                    if (files.isEmpty()) {
+                        refreshPendingCount(clipsDir)
+                        return@withLock false
+                    }
+
+                    for (file in files) {
+                        val result = autoSyncApiClient.uploadClip(serverUrl, apiToken, file)
+                        if (result.isSuccess) {
+                            consecutiveSyncFailures.set(0)
+                            refreshPendingCount(clipsDir)
+                            syncEvents.value = syncEvents.value + 1
+                        } else {
+                            val failures = consecutiveSyncFailures.incrementAndGet()
+                            backoffMs = computeBackoffMs(failures)
+                            refreshPendingCount(clipsDir)
+                            return@withLock true
+                        }
+                    }
+                    refreshPendingCount(clipsDir)
+                    false
+                }
+
+                if (!hasMoreWork) return
+                if (backoffMs > 0L) {
+                    delay(backoffMs)
+                }
+            }
+        }
 
         internal fun refreshPendingCount(clipsDir: File) {
             val count = clipsDir.listFiles { f -> f.isFile && f.extension == "wav" }?.size ?: 0

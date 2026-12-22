@@ -178,9 +178,8 @@ private fun MurmurApp() {
                     onClick = {
                         scope.launch {
                             statusText = "Syncing..."
-                            api.syncPendingClips(serverUrl, apiToken, CaptureService.pendingClipsDir(context))
+                            CaptureService.syncNow(context, api, serverUrl, apiToken)
                                 .onSuccess { count ->
-                                    CaptureService.refreshPendingCount(CaptureService.pendingClipsDir(context))
                                     statusText = "Synced $count clip(s)"
                                     api.fetchTimeline(serverUrl, apiToken).onSuccess { entries = it }
                                 }
