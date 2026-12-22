@@ -99,6 +99,7 @@ class CaptureService : Service() {
     }
 
     private fun saveClip(clipsDir: File, samples: ShortArray) {
+        enforcePendingClipLimit(clipsDir, MAX_PENDING_CHUNKS - 1)
         val timestamp = Instant.now().toString().replace(":", "-")
         val file = File(clipsDir, "${timestamp}_${UUID.randomUUID()}.wav")
         WavWriter.writePcm16(file, samples)
@@ -141,11 +142,26 @@ class CaptureService : Service() {
 
     companion object {
         const val ACTION_STOP = "com.ilopezluna.murmur.action.STOP_CAPTURE"
+        const val MAX_PENDING_CHUNKS = 200
         private const val CHANNEL_ID = "murmur_capture"
         private const val NOTIFICATION_ID = 1001
         val isCapturing = AtomicBoolean(false)
 
         fun pendingClipsDir(context: Context): File = File(context.filesDir, "pending_clips")
+
+        /**
+         * Drops oldest `.wav` clips (sorted by ISO-8601 timestamp filename) so the
+         * pending queue never exceeds [maxChunksToKeep] files.
+         */
+        internal fun enforcePendingClipLimit(clipsDir: File, maxChunksToKeep: Int) {
+            val existing = clipsDir.listFiles { f -> f.isFile && f.extension == "wav" }
+                ?.sortedBy { it.name }
+                ?: return
+            val excess = existing.size - maxChunksToKeep.coerceAtLeast(0)
+            for (i in 0 until excess) {
+                existing[i].delete()
+            }
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, CaptureService::class.java)
