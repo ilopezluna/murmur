@@ -135,7 +135,7 @@ impl SqliteStore {
     /// Ingests a speech segment through `registry` and persists the updated cluster and segment.
     ///
     /// Mutates `registry` only after the SQLite transaction commits so failed writes never
-    /// leave in-memory state ahead of the database.
+    /// leave in-memory state ahead of the database, without cloning past transcript segments.
     pub fn record_segment(
         &mut self,
         registry: &mut SpeakerRegistry,
@@ -144,13 +144,7 @@ impl SqliteStore {
         clip_id: Option<&str>,
         recorded_at: DateTime<Utc>,
     ) -> Result<TranscriptSegment, DbError> {
-        let mut staged = registry.clone();
-        let segment = staged.ingest_segment(text, embedding)?.clone();
-        let cluster = staged
-            .clusters()
-            .iter()
-            .find(|c| c.id == segment.cluster_id)
-            .expect("cluster must exist after ingest");
+        let (cluster, segment, is_new_cluster) = registry.plan_ingest(text, embedding)?;
         let centroid_json = serde_json::to_string(&cluster.centroid)?;
 
         let tx = self.conn.transaction()?;
@@ -182,7 +176,7 @@ impl SqliteStore {
         )?;
         tx.commit()?;
 
-        *registry = staged;
+        registry.commit_ingest(cluster, segment.clone(), is_new_cluster);
         Ok(segment)
     }
 
@@ -196,13 +190,12 @@ impl SqliteStore {
         name: impl Into<String>,
     ) -> Result<(), DbError> {
         let name = name.into();
-        let mut staged = registry.clone();
-        staged.label_cluster(cluster_id, &name)?;
+        let trimmed = registry.validate_label(cluster_id, &name)?;
         self.conn.execute(
             "UPDATE speakers SET display_name = ?1 WHERE id = ?2",
-            params![name.trim(), cluster_id],
+            params![trimmed, cluster_id],
         )?;
-        *registry = staged;
+        registry.label_cluster(cluster_id, trimmed)?;
         Ok(())
     }
 
