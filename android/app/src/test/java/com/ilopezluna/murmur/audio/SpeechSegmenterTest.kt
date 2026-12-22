@@ -131,4 +131,56 @@ class SpeechSegmenterTest {
         assertNotNull(tailClip)
         assertEquals(1 * frameSize, tailClip!!.size)
     }
+
+    @Test
+    fun shortPausesCountTowardMaxClipLength() {
+        val segmenter = SpeechSegmenter(
+            detector = nonZeroDetector,
+            preRollFrames = 0,
+            minSpeechFrames = 2,
+            hangoverFrames = 3,
+            maxSpeechFrames = 6,
+        )
+        val speech = frameOf(1000)
+        val silence = frameOf(0)
+
+        // 1 speech + 2 silence + 1 speech + 1 silence = 5 buffered frames (no flush yet).
+        assertNull(segmenter.feedFrame(speech))
+        assertNull(segmenter.feedFrame(silence))
+        assertNull(segmenter.feedFrame(silence))
+        assertNull(segmenter.feedFrame(speech))
+        assertNull(segmenter.feedFrame(silence))
+
+        // 6th buffered frame (silence within hangover) triggers split at maxSpeechFrames.
+        val clip = segmenter.feedFrame(silence)
+        assertNotNull(clip)
+        assertEquals(6 * frameSize, clip!!.size)
+    }
+
+    @Test
+    fun preRollAndPausesCountTowardMaxClipLength() {
+        val segmenter = SpeechSegmenter(
+            detector = FrameSpeechDetector { it[0] >= 100 },
+            preRollFrames = 2,
+            minSpeechFrames = 2,
+            hangoverFrames = 3,
+            maxSpeechFrames = 6,
+        )
+
+        // 2 pre-roll frames buffered before speech begins.
+        assertNull(segmenter.feedFrame(frameOf(1)))
+        assertNull(segmenter.feedFrame(frameOf(2)))
+
+        // 2 pre-roll + 2 speech + 1 silence = 5 buffered frames.
+        assertNull(segmenter.feedFrame(frameOf(100)))
+        assertNull(segmenter.feedFrame(frameOf(200)))
+        assertNull(segmenter.feedFrame(frameOf(0)))
+
+        // 6th buffered frame (silence within hangover) hits maxSpeechFrames = 6.
+        val clip = segmenter.feedFrame(frameOf(0))
+        assertNotNull(clip)
+        assertEquals(6 * frameSize, clip!!.size)
+        assertArrayEquals(frameOf(1), clip.copyOfRange(0, frameSize))
+        assertArrayEquals(frameOf(2), clip.copyOfRange(frameSize, 2 * frameSize))
+    }
 }
