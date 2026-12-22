@@ -1,0 +1,12 @@
+[package]
+name = "murmur-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Authoritative local Mac server for murmur"
+
+[dependencies]
+axum = "0.8"
+murmur-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
