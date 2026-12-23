@@ -126,6 +126,7 @@ impl SqliteStore {
         self.ensure_column("segments", "duration_ms", "INTEGER")?;
         self.ensure_column("segments", "start_secs", "REAL")?;
         self.ensure_column("segments", "end_secs", "REAL")?;
+        self.ensure_column("segments", "embedding_json", "TEXT")?;
         Ok(())
     }
 
@@ -321,9 +322,13 @@ impl SqliteStore {
         let clip_ref = clip.map(|(id, _)| id);
         for (idx, seg) in batch.segments.iter().enumerate() {
             let (start_secs, end_secs) = offsets.get(idx).copied().unwrap_or((None, None));
+            let embedding_json = items
+                .get(idx)
+                .map(|(_, emb)| serde_json::to_string(emb))
+                .transpose()?;
             tx.execute(
-                "INSERT INTO segments (id, cluster_id, text, suggested_name, clip_id, recorded_at, captured_at, duration_ms, start_secs, end_secs)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO segments (id, cluster_id, text, suggested_name, clip_id, recorded_at, captured_at, duration_ms, start_secs, end_secs, embedding_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     seg.id as i64,
                     seg.cluster_id,
@@ -335,6 +340,7 @@ impl SqliteStore {
                     meta.duration_ms,
                     start_secs.map(f64::from),
                     end_secs.map(f64::from),
+                    embedding_json,
                 ],
             )?;
         }
@@ -357,8 +363,9 @@ impl SqliteStore {
         clip_id: Option<&str>,
         recorded_at: DateTime<Utc>,
     ) -> Result<TranscriptSegment, DbError> {
-        let (cluster, segment, is_new_cluster) = registry.plan_ingest(text, embedding)?;
+        let (cluster, segment, is_new_cluster) = registry.plan_ingest(text, embedding.clone())?;
         let centroid_json = serde_json::to_string(&cluster.centroid)?;
+        let embedding_json = serde_json::to_string(&embedding)?;
 
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -376,15 +383,16 @@ impl SqliteStore {
             ],
         )?;
         tx.execute(
-            "INSERT INTO segments (id, cluster_id, text, suggested_name, clip_id, recorded_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO segments (id, cluster_id, text, suggested_name, clip_id, recorded_at, embedding_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 segment.id as i64,
                 segment.cluster_id,
                 segment.text,
                 segment.suggested_name,
                 clip_id,
-                recorded_at.to_rfc3339()
+                recorded_at.to_rfc3339(),
+                embedding_json,
             ],
         )?;
         tx.commit()?;
@@ -854,5 +862,40 @@ mod tests {
             .map(|e| e.text)
             .collect();
         assert_eq!(page2, vec!["First"]);
+    }
+
+    #[test]
+    fn persists_segment_embeddings_for_single_and_batch_inserts() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let mut registry = store.load_registry().unwrap();
+        let now = Utc::now();
+
+        store
+            .record_segment(&mut registry, "Single", vec![0.6, 0.8, 0.0], None, now)
+            .unwrap();
+        store
+            .record_clip_batch(
+                &mut registry,
+                Some("clip-emb-1"),
+                None,
+                &[("Batch".to_string(), vec![0.0, 0.0, 1.0])],
+                now,
+            )
+            .unwrap();
+
+        let mut stmt = store
+            .conn
+            .prepare("SELECT text, embedding_json FROM segments ORDER BY id ASC")
+            .unwrap();
+        let rows: Vec<(String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        let e1: Vec<f32> = serde_json::from_str(rows[0].1.as_deref().unwrap()).unwrap();
+        let e2: Vec<f32> = serde_json::from_str(rows[1].1.as_deref().unwrap()).unwrap();
+        assert_eq!(e1, vec![0.6, 0.8, 0.0]);
+        assert_eq!(e2, vec![0.0, 0.0, 1.0]);
     }
 }
