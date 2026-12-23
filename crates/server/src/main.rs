@@ -3,6 +3,7 @@
 pub mod api;
 pub mod db;
 pub mod embedder;
+pub mod engine;
 pub mod fbank;
 pub mod pipeline;
 pub mod storage;
@@ -22,10 +23,11 @@ use crate::db::SqliteStore;
 use crate::embedder::{
     ONNX_DEFAULT_MATCH_THRESHOLD, ONNX_DEFAULT_SUGGESTION_THRESHOLD, OnnxSpeakerEmbedder,
 };
+use crate::engine::InProcessEngine;
 use crate::pipeline::{
-    Diarizer, HttpAsrTranscriber, HttpDiarizer, NoopDiarizer, PipelineError, PipelineProcessor,
-    SpeakerEmbedder, Transcriber, WhisperCliTranscriber, WhisperServerTranscriber, WholeClipVad,
-    parse_allowed_languages,
+    Diarizer, HttpAsrTranscriber, HttpDiarizer, NoopDiarizer, PipelineError, SpeakerEmbedder,
+    Transcriber, TranscriptionResult, WhisperCliTranscriber, WhisperServerTranscriber,
+    WholeClipVad, parse_allowed_languages,
 };
 use crate::storage::{AudioStore, LocalDiskStore, S3Store};
 
@@ -67,6 +69,25 @@ impl Transcriber for ServerTranscriber {
             }
             ServerTranscriber::Cli(cli) => cli.transcribe_with_language_at(pcm_16khz, clip_time),
             ServerTranscriber::Http(http) => http.transcribe_with_language_at(pcm_16khz, clip_time),
+        }
+    }
+
+    fn transcribe_with_hint(
+        &self,
+        pcm_16khz: &[f32],
+        language_hint: Option<&str>,
+        allowed_languages: &[String],
+    ) -> Result<TranscriptionResult, PipelineError> {
+        match self {
+            ServerTranscriber::AsrSidecar(asr) => {
+                asr.transcribe_with_hint(pcm_16khz, language_hint, allowed_languages)
+            }
+            ServerTranscriber::Cli(cli) => {
+                cli.transcribe_with_hint(pcm_16khz, language_hint, allowed_languages)
+            }
+            ServerTranscriber::Http(http) => {
+                http.transcribe_with_hint(pcm_16khz, language_hint, allowed_languages)
+            }
         }
     }
 }
@@ -148,20 +169,20 @@ fn main() {
         (Some(url), _) => ServerTranscriber::AsrSidecar(
             HttpAsrTranscriber::new(url)
                 .expect("invalid MURMUR_ASR_URL")
-                .with_allowed_languages(allowed_languages)
+                .with_allowed_languages(allowed_languages.clone())
                 .with_initial_prompt(initial_prompt)
                 .with_language_thresholds(lang_min_secs, lang_min_prob),
         ),
         (None, Some(url)) => ServerTranscriber::Http(
             WhisperServerTranscriber::new(url)
                 .expect("invalid MURMUR_WHISPER_SERVER_URL")
-                .with_allowed_languages(allowed_languages)
+                .with_allowed_languages(allowed_languages.clone())
                 .with_initial_prompt(initial_prompt),
         ),
         (None, None) => ServerTranscriber::Cli(
             WhisperCliTranscriber::new(model_path)
                 .with_vad_model(vad_model_path)
-                .with_allowed_languages(allowed_languages)
+                .with_allowed_languages(allowed_languages.clone())
                 .with_initial_prompt(initial_prompt),
         ),
     };
@@ -269,15 +290,16 @@ fn main() {
     let state = Arc::new(AppState {
         store: Mutex::new(store),
         registry: Mutex::new(registry),
-        processor: Arc::new(
-            PipelineProcessor::new(WholeClipVad::default(), transcriber, embedder)
+        engine: Arc::new(
+            InProcessEngine::new(WholeClipVad::default(), transcriber, embedder)
                 .with_diarizer(diarizer),
         ),
         extraction_semaphore: Arc::new(Semaphore::new(1)),
-        clips_dir,
         audio_store,
         api_token,
         conversation_gap_secs,
+        allowed_languages,
+        last_language: Mutex::new(None),
     });
 
     runtime.block_on(async move {

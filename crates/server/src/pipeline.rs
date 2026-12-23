@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use hound::{SampleFormat, WavReader};
-use murmur_core::language::{LanguagePolicy, PreviousLanguage, decide_language};
+use murmur_core::language::{LanguagePolicy, LanguageSource, PreviousLanguage, decide_language};
 use murmur_core::speaker::{Embedding, SpeakerRegistry, TranscriptSegment};
 use serde::Deserialize;
 use thiserror::Error;
 
 use crate::db::{DbError, SqliteStore};
+use crate::engine::{Engine, EngineInput, EngineOptions, InProcessEngine};
 
 /// Expected sample rate (Hz) for Whisper and speaker embedding models.
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
@@ -82,6 +83,14 @@ pub trait VoiceActivityDetector: Send + Sync {
     fn detect_speech(&self, pcm_16khz: &[f32]) -> Result<Vec<SpeechWindow>, PipelineError>;
 }
 
+/// Structured result returned by a stateless [`Transcriber::transcribe_with_hint`] call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptionResult {
+    pub text: String,
+    pub language: Option<String>,
+    pub language_probability: Option<f32>,
+}
+
 /// Transcribes a 16 kHz mono PCM speech segment into text.
 pub trait Transcriber: Send + Sync {
     fn transcribe(&self, pcm_16khz: &[f32]) -> Result<String, PipelineError>;
@@ -101,6 +110,21 @@ pub trait Transcriber: Send + Sync {
         _clip_time: DateTime<Utc>,
     ) -> Result<(String, Option<String>), PipelineError> {
         self.transcribe_with_language(pcm_16khz)
+    }
+
+    /// Stateless transcription accepting a server-supplied language hint and allow-list.
+    fn transcribe_with_hint(
+        &self,
+        pcm_16khz: &[f32],
+        _language_hint: Option<&str>,
+        _allowed_languages: &[String],
+    ) -> Result<TranscriptionResult, PipelineError> {
+        let (text, language) = self.transcribe_with_language(pcm_16khz)?;
+        Ok(TranscriptionResult {
+            text,
+            language,
+            language_probability: None,
+        })
     }
 }
 
@@ -366,6 +390,27 @@ impl AudioFormat {
     }
 }
 
+/// Decodes raw WAV, Ogg Opus, or M4A/AAC bytes into 16 kHz mono `f32` samples in `[-1.0, 1.0]`.
+pub fn decode_audio_bytes_16khz_mono(
+    bytes: &[u8],
+    content_type: Option<&str>,
+) -> Result<Vec<f32>, PipelineError> {
+    match AudioFormat::detect(content_type, bytes) {
+        Some(AudioFormat::Wav) => decode_wav_reader_16khz_mono(WavReader::new(Cursor::new(bytes))?),
+        Some(fmt @ (AudioFormat::OggOpus | AudioFormat::M4a)) => {
+            let tmp = tempfile::Builder::new()
+                .prefix("murmur-decode-")
+                .suffix(&format!(".{}", fmt.extension()))
+                .tempfile()?;
+            std::fs::write(tmp.path(), bytes)?;
+            decode_compressed_16khz_mono(tmp.path())
+        }
+        None => Err(PipelineError::UnsupportedFormat(
+            "unrecognized audio format (expected WAV, Ogg Opus, or M4A)".to_string(),
+        )),
+    }
+}
+
 /// Decodes a WAV, Ogg Opus, or M4A/AAC file into 16 kHz mono `f32` samples in `[-1.0, 1.0]`.
 pub fn decode_audio_16khz_mono(path: &Path) -> Result<Vec<f32>, PipelineError> {
     use std::io::Read;
@@ -487,7 +532,12 @@ fn decode_compressed_16khz_mono(path: &Path) -> Result<Vec<f32>, PipelineError> 
 
 /// Decodes a 16 kHz mono WAV file into normalized `f32` samples in `[-1.0, 1.0]`.
 pub fn decode_wav_16khz_mono(path: &Path) -> Result<Vec<f32>, PipelineError> {
-    let reader = WavReader::open(path)?;
+    decode_wav_reader_16khz_mono(WavReader::open(path)?)
+}
+
+fn decode_wav_reader_16khz_mono<R: std::io::Read>(
+    reader: WavReader<R>,
+) -> Result<Vec<f32>, PipelineError> {
     let spec = reader.spec();
     if spec.sample_rate != TARGET_SAMPLE_RATE {
         return Err(PipelineError::UnsupportedFormat(format!(
@@ -1126,6 +1176,15 @@ impl HttpAsrTranscriber {
         wav_bytes: &[u8],
         language: Option<&str>,
     ) -> Result<AsrResponse, PipelineError> {
+        self.post_transcribe_with_allowed(wav_bytes, language, &self.allowed_languages)
+    }
+
+    fn post_transcribe_with_allowed(
+        &self,
+        wav_bytes: &[u8],
+        language: Option<&str>,
+        allowed_languages: &[String],
+    ) -> Result<AsrResponse, PipelineError> {
         let mut req = self
             .client
             .post(&self.endpoint)
@@ -1135,8 +1194,8 @@ impl HttpAsrTranscriber {
         let mut query: Vec<(&str, String)> = Vec::new();
         if let Some(lang) = language.filter(|l| !l.is_empty() && *l != "auto") {
             query.push(("language", lang.to_string()));
-        } else if !self.allowed_languages.is_empty() {
-            query.push(("languages", self.allowed_languages.join(",")));
+        } else if !allowed_languages.is_empty() {
+            query.push(("languages", allowed_languages.join(",")));
         }
         if let Some(prompt) = self.initial_prompt.as_deref() {
             query.push(("prompt", prompt.to_string()));
@@ -1161,6 +1220,116 @@ impl HttpAsrTranscriber {
         response
             .json::<AsrResponse>()
             .map_err(|e| PipelineError::Transcription(format!("invalid ASR sidecar JSON: {e}")))
+    }
+
+    fn transcribe_stateless(
+        &self,
+        pcm_16khz: &[f32],
+        language_hint: Option<&str>,
+        allowed_languages: &[String],
+    ) -> Result<TranscriptionResult, PipelineError> {
+        let started = Instant::now();
+        let wav_bytes = encode_wav_16khz_mono(pcm_16khz)?;
+        let allowed = if allowed_languages.is_empty() {
+            self.allowed_languages.clone()
+        } else {
+            allowed_languages.to_vec()
+        };
+        let policy = LanguagePolicy {
+            allowed,
+            min_secs: self.lang_min_secs,
+            min_prob: self.lang_min_prob,
+            ..LanguagePolicy::default()
+        };
+        let duration_secs = pcm_16khz.len() as f32 / TARGET_SAMPLE_RATE as f32;
+        let now = Utc::now();
+        let prev = language_hint.map(|lang| PreviousLanguage {
+            language: lang.to_string(),
+            at: now,
+        });
+
+        if let [only_lang] = policy.allowed.as_slice() {
+            let resp = self.post_transcribe_with_allowed(&wav_bytes, Some(only_lang), &policy.allowed)?;
+            let text = resp.text.trim().to_string();
+            eprintln!(
+                "[asr-sidecar] lang={only_lang} (forced) elapsed_ms={} chars={}",
+                started.elapsed().as_millis(),
+                text.len()
+            );
+            return Ok(TranscriptionResult {
+                text,
+                language: Some(only_lang.clone()),
+                language_probability: None,
+            });
+        }
+
+        // Short clip: skip auto-detection and force inherited or primary language directly.
+        if duration_secs < policy.min_secs {
+            let decision =
+                decide_language(&policy, duration_secs, None, None, prev.as_ref(), now);
+            let resp = self.post_transcribe_with_allowed(
+                &wav_bytes,
+                Some(&decision.language),
+                &policy.allowed,
+            )?;
+            let text = resp.text.trim().to_string();
+            eprintln!(
+                "[asr-sidecar] short={duration_secs:.2}s lang={} ({:?}) elapsed_ms={} chars={}",
+                decision.language,
+                decision.source,
+                started.elapsed().as_millis(),
+                text.len()
+            );
+            return Ok(TranscriptionResult {
+                text,
+                language: Some(decision.language),
+                language_probability: None,
+            });
+        }
+
+        let resp = self.post_transcribe_with_allowed(&wav_bytes, None, &policy.allowed)?;
+        let detected = resp
+            .language
+            .as_deref()
+            .map(normalize_whisper_language)
+            .filter(|s| !s.is_empty());
+        let prob = resp.language_probability.map(|p| p as f32);
+        let decision = decide_language(
+            &policy,
+            duration_secs,
+            detected.as_deref(),
+            prob,
+            prev.as_ref(),
+            now,
+        );
+
+        let final_text = if detected.as_deref() != Some(decision.language.as_str()) {
+            let fallback = self.post_transcribe_with_allowed(
+                &wav_bytes,
+                Some(&decision.language),
+                &policy.allowed,
+            )?;
+            fallback.text.trim().to_string()
+        } else {
+            resp.text.trim().to_string()
+        };
+
+        eprintln!(
+            "[asr-sidecar] lang={} ({:?}, det={}, p={:.2}) elapsed_ms={} chars={}",
+            decision.language,
+            decision.source,
+            detected.as_deref().unwrap_or("unknown"),
+            prob.unwrap_or(0.0),
+            started.elapsed().as_millis(),
+            final_text.len()
+        );
+        Ok(TranscriptionResult {
+            text: final_text,
+            language: Some(decision.language),
+            language_probability: (decision.source == LanguageSource::Detected)
+                .then_some(prob)
+                .flatten(),
+        })
     }
 }
 
@@ -1261,14 +1430,20 @@ impl Transcriber for HttpAsrTranscriber {
         );
         Ok((final_text, Some(decision.language)))
     }
+
+    fn transcribe_with_hint(
+        &self,
+        pcm_16khz: &[f32],
+        language_hint: Option<&str>,
+        allowed_languages: &[String],
+    ) -> Result<TranscriptionResult, PipelineError> {
+        self.transcribe_stateless(pcm_16khz, language_hint, allowed_languages)
+    }
 }
 
-/// Orchestrates VAD, optional diarization, transcription, speaker embedding extraction, and retention cleanup.
+/// Orchestrates clip extraction via [`InProcessEngine`] and SQLite persistence / retention cleanup.
 pub struct PipelineProcessor<V, T, E> {
-    vad: V,
-    transcriber: T,
-    embedder: E,
-    diarizer: Arc<dyn Diarizer>,
+    engine: InProcessEngine<V, T, E>,
 }
 
 impl<V, T, E> PipelineProcessor<V, T, E>
@@ -1279,15 +1454,12 @@ where
 {
     pub fn new(vad: V, transcriber: T, embedder: E) -> Self {
         Self {
-            vad,
-            transcriber,
-            embedder,
-            diarizer: Arc::new(NoopDiarizer),
+            engine: InProcessEngine::new(vad, transcriber, embedder),
         }
     }
 
     pub fn with_diarizer(mut self, diarizer: Arc<dyn Diarizer>) -> Self {
-        self.diarizer = diarizer;
+        self.engine = self.engine.with_diarizer(diarizer);
         self
     }
 
@@ -1326,106 +1498,45 @@ where
         self.extract_diarized_segments_with_stats_at(audio_path, Utc::now())
     }
 
-    /// Like `extract_diarized_segments_with_stats`, passing the clip's capture timestamp for language history.
+    /// Like `extract_diarized_segments_with_stats`, delegating all audio processing to [`Engine::process`].
     pub fn extract_diarized_segments_with_stats_at(
         &self,
         audio_path: &Path,
-        clip_time: DateTime<Utc>,
+        _clip_time: DateTime<Utc>,
     ) -> Result<(Vec<ExtractedSegment>, AudioStats), PipelineError> {
-        let started = Instant::now();
-        let pcm = decode_audio_16khz_mono(audio_path)?;
-        let stats = compute_audio_stats(&pcm);
-        let windows = self.vad.detect_speech(&pcm)?;
-        let window_count = windows.len();
-        let mut items = Vec::with_capacity(window_count);
-
-        for window in windows {
-            let slice = &pcm[window.start..window.end];
-            if self.diarizer.is_noop() {
-                let (text, language) =
-                    self.transcriber.transcribe_with_language_at(slice, clip_time)?;
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let embedding = self.embedder.extract_embedding(slice)?;
-                items.push(ExtractedSegment {
-                    text: trimmed.to_string(),
-                    embedding,
-                    start_secs: None,
-                    end_secs: None,
-                    language,
-                });
-                continue;
-            }
-
-            let window_duration = slice.len() as f32 / TARGET_SAMPLE_RATE as f32;
-            let raw_turns = self.diarizer.diarize(slice)?;
-            let turns =
-                resolve_non_overlapping_turns(&raw_turns, window_duration, MIN_DIARIZED_TURN_SECS);
-            let window_offset_secs = window.start as f32 / TARGET_SAMPLE_RATE as f32;
-
-            for turn in turns {
-                let start_idx = ((turn.start_secs * TARGET_SAMPLE_RATE as f32).round() as usize)
-                    .min(slice.len());
-                let end_idx = ((turn.end_secs * TARGET_SAMPLE_RATE as f32).round() as usize)
-                    .min(slice.len());
-                if end_idx <= start_idx {
-                    continue;
-                }
-                let turn_slice = &slice[start_idx..end_idx];
-                let (text, language) = self
-                    .transcriber
-                    .transcribe_with_language_at(turn_slice, clip_time)?;
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let embedding = self.embedder.extract_embedding(turn_slice)?;
-                items.push(ExtractedSegment {
-                    text: trimmed.to_string(),
-                    embedding,
-                    start_secs: Some(window_offset_secs + turn.start_secs),
-                    end_secs: Some(window_offset_secs + turn.end_secs),
-                    language,
-                });
-            }
-        }
-
-        let total_chars: usize = items.iter().map(|s| s.text.chars().count()).sum();
-        let log_transcripts = matches!(
-            std::env::var("MURMUR_LOG_TRANSCRIPTS").as_deref(),
-            Ok("1") | Ok("true") | Ok("TRUE")
-        );
-        if log_transcripts {
-            let preview: String = items
-                .first()
-                .map(|s| s.text.chars().take(80).collect())
-                .unwrap_or_else(|| "<empty/skipped>".to_string());
-            eprintln!(
-                "[pipeline] duration={:.2}s rms={:.4} peak={:.4} windows={} segments={} chars={} elapsed_ms={} preview={:?}",
-                stats.duration_secs,
-                stats.rms,
-                stats.peak,
-                window_count,
-                items.len(),
-                total_chars,
-                started.elapsed().as_millis(),
-                preview
-            );
+        let audio_bytes = std::fs::read(audio_path)?;
+        let output = self.engine.process(EngineInput {
+            audio_bytes,
+            content_type: None,
+            options: EngineOptions::default(),
+        })?;
+        let stats = AudioStats {
+            duration_secs: output.audio.duration_secs,
+            rms: output.audio.rms,
+            peak: output.audio.peak,
+        };
+        let items = if output.is_speech {
+            output
+                .turns
+                .into_iter()
+                .map(|t| {
+                    let embedding = t.embedding.ok_or_else(|| {
+                        PipelineError::Embedding(
+                            "engine returned turn without embedding".to_string(),
+                        )
+                    })?;
+                    Ok(ExtractedSegment {
+                        text: t.text,
+                        embedding,
+                        start_secs: Some(t.start_secs),
+                        end_secs: Some(t.end_secs),
+                        language: t.language,
+                    })
+                })
+                .collect::<Result<Vec<_>, PipelineError>>()?
         } else {
-            eprintln!(
-                "[pipeline] duration={:.2}s rms={:.4} peak={:.4} windows={} segments={} chars={} elapsed_ms={}",
-                stats.duration_secs,
-                stats.rms,
-                stats.peak,
-                window_count,
-                items.len(),
-                total_chars,
-                started.elapsed().as_millis(),
-            );
-        }
-
+            Vec::new()
+        };
         Ok((items, stats))
     }
 

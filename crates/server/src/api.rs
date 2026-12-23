@@ -1,6 +1,5 @@
 //! HTTP API handlers and router for `murmur-server`.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
@@ -14,16 +13,15 @@ use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use murmur_core::conversation::{
     Conversation, group_into_conversations_with_gap, local_day_bounds,
 };
+use murmur_core::language::{DEFAULT_LANG_HISTORY_SECS, PreviousLanguage};
 use murmur_core::retention::{DEFAULT_RETENTION_DAYS, RetentionPolicy};
 use murmur_core::speaker::{SpeakerError, SpeakerRegistry};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::db::{ClipCaptureMetadata, DbError, SqliteStore, TimelineEntry};
-use crate::pipeline::{
-    AudioFormat, MAX_DECODED_SAMPLES, PipelineError, PipelineProcessor, SpeakerEmbedder,
-    TARGET_SAMPLE_RATE, Transcriber, VoiceActivityDetector,
-};
+use crate::engine::{Engine, EngineInput, EngineOptions};
+use crate::pipeline::{AudioFormat, MAX_DECODED_SAMPLES, PipelineError, TARGET_SAMPLE_RATE};
 use crate::storage::{AudioStore, StorageError};
 
 const MAX_CLIP_DURATION_MS: i64 = (MAX_DECODED_SAMPLES as i64 * 1000) / TARGET_SAMPLE_RATE as i64;
@@ -35,15 +33,16 @@ pub const MAX_CLIP_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_TIMELINE_PAGE_LIMIT: usize = 200;
 
 /// Shared authoritative application state.
-pub struct AppState<V, T, E> {
+pub struct AppState {
     pub store: Mutex<SqliteStore>,
     pub registry: Mutex<SpeakerRegistry>,
-    pub processor: Arc<PipelineProcessor<V, T, E>>,
+    pub engine: Arc<dyn Engine>,
     pub extraction_semaphore: Arc<Semaphore>,
-    pub clips_dir: PathBuf,
     pub audio_store: Arc<dyn AudioStore>,
     pub api_token: String,
     pub conversation_gap_secs: i64,
+    pub allowed_languages: Vec<String>,
+    pub last_language: Mutex<Option<PreviousLanguage>>,
 }
 
 #[derive(Serialize)]
@@ -121,28 +120,23 @@ impl From<PipelineError> for ApiError {
     }
 }
 
-pub fn router<V, T, E>(state: Arc<AppState<V, T, E>>) -> Router
-where
-    V: VoiceActivityDetector + 'static,
-    T: Transcriber + 'static,
-    E: SpeakerEmbedder + 'static,
-{
+pub fn router(state: Arc<AppState>) -> Router {
     let protected = Router::new()
         .route(
             "/api/clips",
-            post(upload_clip::<V, T, E>).layer(DefaultBodyLimit::max(MAX_CLIP_UPLOAD_BYTES)),
+            post(upload_clip).layer(DefaultBodyLimit::max(MAX_CLIP_UPLOAD_BYTES)),
         )
-        .route("/api/clips/{clip_id}/audio", get(get_clip_audio::<V, T, E>))
-        .route("/api/timeline", get(get_timeline::<V, T, E>))
-        .route("/api/conversations", get(get_conversations::<V, T, E>))
-        .route("/api/speakers/{cluster_id}/label", post(label_speaker::<V, T, E>))
+        .route("/api/clips/{clip_id}/audio", get(get_clip_audio))
+        .route("/api/timeline", get(get_timeline))
+        .route("/api/conversations", get(get_conversations))
+        .route("/api/speakers/{cluster_id}/label", post(label_speaker))
         .route(
             "/api/settings/retention",
-            get(get_retention::<V, T, E>).put(update_retention::<V, T, E>),
+            get(get_retention).put(update_retention),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            require_bearer_token::<V, T, E>,
+            require_bearer_token,
         ));
 
     Router::new()
@@ -151,8 +145,8 @@ where
         .with_state(state)
 }
 
-async fn require_bearer_token<V, T, E>(
-    State(state): State<Arc<AppState<V, T, E>>>,
+async fn require_bearer_token(
+    State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
@@ -192,16 +186,11 @@ fn validate_clip_id(raw: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_string())
 }
 
-async fn upload_clip<V, T, E>(
-    State(state): State<Arc<AppState<V, T, E>>>,
+async fn upload_clip(
+    State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<(StatusCode, Json<Vec<TimelineEntry>>), ApiError>
-where
-    V: VoiceActivityDetector + 'static,
-    T: Transcriber + 'static,
-    E: SpeakerEmbedder + 'static,
-{
+) -> Result<(StatusCode, Json<Vec<TimelineEntry>>), ApiError> {
     if body.is_empty() {
         return Err(ApiError::BadRequest("empty audio payload".to_string()));
     }
@@ -266,40 +255,56 @@ where
         }
     }
 
-    std::fs::create_dir_all(&state.clips_dir)
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
-
-    let temp_file = tempfile::Builder::new()
-        .prefix("upload-")
-        .suffix(&format!(".{}", audio_format.extension()))
-        .tempfile_in(&state.clips_dir)
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
-    std::fs::write(temp_file.path(), &body).map_err(|e| ApiError::Internal(e.to_string()))?;
-
-    // Serialize heavy Whisper/embedding extraction (1 at a time) without holding DB/registry locks.
+    // Serialize heavy audio-engine extraction (1 at a time) without holding DB/registry locks.
     let _permit = state
         .extraction_semaphore
         .acquire()
         .await
         .map_err(|_| ApiError::Internal("extraction semaphore closed".to_string()))?;
-    let processor = state.processor.clone();
-    let temp_path = temp_file.path().to_path_buf();
+    let engine = state.engine.clone();
     let clip_time = capture_meta.captured_at.unwrap_or(recorded_at);
-    let (extracted, audio_stats) = tokio::task::spawn_blocking(move || {
-        processor.extract_diarized_segments_with_stats_at(&temp_path, clip_time)
-    })
-    .await
-    .map_err(|e| ApiError::Internal(format!("pipeline worker panicked: {e}")))??;
+    let language_hint = state
+        .last_language
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|prev| {
+            let elapsed = clip_time - prev.at;
+            elapsed >= chrono::Duration::zero()
+                && elapsed <= chrono::Duration::seconds(DEFAULT_LANG_HISTORY_SECS)
+                && state.allowed_languages.iter().any(|l| l == &prev.language)
+        })
+        .map(|prev| prev.language);
+    let engine_input = EngineInput {
+        audio_bytes: body.to_vec(),
+        content_type: content_type.map(ToString::to_string),
+        options: EngineOptions {
+            language_hint,
+            allowed_languages: state.allowed_languages.clone(),
+        },
+    };
+    let output = tokio::task::spawn_blocking(move || engine.process(engine_input))
+        .await
+        .map_err(|e| ApiError::Internal(format!("pipeline worker panicked: {e}")))??;
+
+    if let Some(lang) = output.turns.iter().rev().find_map(|t| t.language.clone())
+        && let Ok(mut guard) = state.last_language.lock()
+    {
+        *guard = Some(PreviousLanguage {
+            language: lang,
+            at: clip_time,
+        });
+    }
 
     if capture_meta.duration_ms.is_none() {
-        let computed_ms = ((audio_stats.duration_secs as f64) * 1000.0).round() as i64;
+        let computed_ms = ((output.audio.duration_secs as f64) * 1000.0).round() as i64;
         capture_meta.duration_ms = Some(computed_ms.clamp(0, MAX_CLIP_DURATION_MS));
     }
     if capture_meta.mean_rms.is_none() {
-        capture_meta.mean_rms = Some(audio_stats.rms as f64);
+        capture_meta.mean_rms = Some(output.audio.rms as f64);
     }
 
-    if extracted.is_empty() {
+    if !output.is_speech || output.turns.is_empty() {
         eprintln!(
             "[api] POST /api/clips clip_id={clip_id} bytes={} segments=0 (discarded)",
             body.len()
@@ -307,15 +312,21 @@ where
         return Ok((StatusCode::CREATED, Json(Vec::new())));
     }
 
-    let items: Vec<(String, murmur_core::speaker::Embedding)> = extracted
-        .iter()
-        .map(|s| (s.text.clone(), s.embedding.clone()))
-        .collect();
-    let offsets: Vec<(Option<f32>, Option<f32>)> = extracted
-        .iter()
-        .map(|s| (s.start_secs, s.end_secs))
-        .collect();
-    let languages: Vec<Option<String>> = extracted.iter().map(|s| s.language.clone()).collect();
+    let mut items: Vec<(String, murmur_core::speaker::Embedding)> =
+        Vec::with_capacity(output.turns.len());
+    let mut offsets: Vec<(Option<f32>, Option<f32>)> = Vec::with_capacity(output.turns.len());
+    let mut languages: Vec<Option<String>> = Vec::with_capacity(output.turns.len());
+    for turn in output.turns {
+        let embedding = turn
+            .embedding
+            .filter(|emb| !emb.is_empty())
+            .ok_or_else(|| {
+                PipelineError::Embedding("engine returned turn without embedding".to_string())
+            })?;
+        items.push((turn.text, embedding));
+        offsets.push((Some(turn.start_secs), Some(turn.end_secs)));
+        languages.push(turn.language);
+    }
 
     // Persist the audio through the pluggable AudioStore before committing SQLite while
     // still holding `_permit` so two concurrent uploads with the same `clip_id` never race.
@@ -427,8 +438,8 @@ where
     Ok((StatusCode::CREATED, Json(entries)))
 }
 
-async fn get_clip_audio<V, T, E>(
-    State(state): State<Arc<AppState<V, T, E>>>,
+async fn get_clip_audio(
+    State(state): State<Arc<AppState>>,
     Path(raw_clip_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let clip_id = validate_clip_id(&raw_clip_id)?;
@@ -464,8 +475,8 @@ async fn get_clip_audio<V, T, E>(
     ))
 }
 
-async fn get_timeline<V, T, E>(
-    State(state): State<Arc<AppState<V, T, E>>>,
+async fn get_timeline(
+    State(state): State<Arc<AppState>>,
     Query(query): Query<TimelineQuery>,
 ) -> Result<Json<Vec<TimelineEntry>>, ApiError> {
     let limit = match query.limit {
@@ -487,8 +498,8 @@ async fn get_timeline<V, T, E>(
     Ok(Json(entries))
 }
 
-async fn get_conversations<V, T, E>(
-    State(state): State<Arc<AppState<V, T, E>>>,
+async fn get_conversations(
+    State(state): State<Arc<AppState>>,
     Query(query): Query<ConversationsQuery>,
 ) -> Result<Json<Vec<Conversation>>, ApiError> {
     let date = NaiveDate::parse_from_str(query.date.trim(), "%Y-%m-%d").map_err(|_| {
@@ -512,8 +523,8 @@ async fn get_conversations<V, T, E>(
     Ok(Json(conversations))
 }
 
-async fn label_speaker<V, T, E>(
-    State(state): State<Arc<AppState<V, T, E>>>,
+async fn label_speaker(
+    State(state): State<Arc<AppState>>,
     Path(cluster_id): Path<String>,
     Json(req): Json<LabelRequest>,
 ) -> Result<StatusCode, ApiError> {
@@ -529,8 +540,8 @@ async fn label_speaker<V, T, E>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn get_retention<V, T, E>(
-    State(state): State<Arc<AppState<V, T, E>>>,
+async fn get_retention(
+    State(state): State<Arc<AppState>>,
 ) -> Result<Json<RetentionPolicy>, ApiError> {
     let store = state
         .store
@@ -539,8 +550,8 @@ async fn get_retention<V, T, E>(
     Ok(Json(store.retention_policy()?))
 }
 
-async fn update_retention<V, T, E>(
-    State(state): State<Arc<AppState<V, T, E>>>,
+async fn update_retention(
+    State(state): State<Arc<AppState>>,
     Json(policy): Json<RetentionPolicy>,
 ) -> Result<Json<RetentionPolicy>, ApiError> {
     if policy.max_age_days <= 0 {
@@ -559,6 +570,7 @@ async fn update_retention<V, T, E>(
 #[cfg(test)]
 mod tests {
     use std::f32::consts::PI;
+    use std::path::PathBuf;
 
     use axum::body::Body;
     use axum::http::Request;
@@ -568,7 +580,12 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::pipeline::{TARGET_SAMPLE_RATE, WholeClipVad};
+    use crate::engine::{
+        AudioInfo, ENGINE_SCHEMA_VERSION, EngineOutput, FakeEngine, InProcessEngine, Turn,
+    };
+    use crate::pipeline::{
+        DEFAULT_ALLOWED_LANGUAGES, SpeakerEmbedder, TARGET_SAMPLE_RATE, Transcriber, WholeClipVad,
+    };
 
     const TEST_TOKEN: &str = "test-secret-token";
 
@@ -610,23 +627,34 @@ mod tests {
         make_wav_bytes_with_samples(8_000)
     }
 
-    fn test_state(clips_dir: PathBuf) -> Arc<AppState<WholeClipVad, TestTranscriber, TestEmbedder>> {
+    fn test_state_with_engine(clips_dir: PathBuf, engine: Arc<dyn Engine>) -> Arc<AppState> {
         let store = SqliteStore::open_in_memory().unwrap();
         let registry = store.load_registry().unwrap();
         Arc::new(AppState {
             store: Mutex::new(store),
             registry: Mutex::new(registry),
-            processor: Arc::new(PipelineProcessor::new(
+            engine,
+            extraction_semaphore: Arc::new(Semaphore::new(1)),
+            audio_store: Arc::new(crate::storage::LocalDiskStore::new(clips_dir)),
+            api_token: TEST_TOKEN.to_string(),
+            conversation_gap_secs: DEFAULT_CONVERSATION_GAP_SECS,
+            allowed_languages: DEFAULT_ALLOWED_LANGUAGES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            last_language: Mutex::new(None),
+        })
+    }
+
+    fn test_state(clips_dir: PathBuf) -> Arc<AppState> {
+        test_state_with_engine(
+            clips_dir,
+            Arc::new(InProcessEngine::new(
                 WholeClipVad::default(),
                 TestTranscriber,
                 TestEmbedder,
             )),
-            extraction_semaphore: Arc::new(Semaphore::new(1)),
-            audio_store: Arc::new(crate::storage::LocalDiskStore::new(clips_dir.clone())),
-            clips_dir,
-            api_token: TEST_TOKEN.to_string(),
-            conversation_gap_secs: DEFAULT_CONVERSATION_GAP_SECS,
-        })
+        )
     }
 
     #[tokio::test]
@@ -1029,21 +1057,13 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let store = SqliteStore::open_in_memory().unwrap();
-        let registry = store.load_registry().unwrap();
-        let state = Arc::new(AppState {
-            store: Mutex::new(store),
-            registry: Mutex::new(registry),
-            processor: Arc::new(
-                PipelineProcessor::new(WholeClipVad::default(), TestTranscriber, HalfClipEmbedder)
+        let state = test_state_with_engine(
+            dir.path().join("clips"),
+            Arc::new(
+                InProcessEngine::new(WholeClipVad::default(), TestTranscriber, HalfClipEmbedder)
                     .with_diarizer(Arc::new(TwoTurnDiarizer)),
             ),
-            extraction_semaphore: Arc::new(Semaphore::new(1)),
-            audio_store: Arc::new(crate::storage::LocalDiskStore::new(dir.path().join("clips"))),
-            clips_dir: dir.path().join("clips"),
-            api_token: TEST_TOKEN.to_string(),
-            conversation_gap_secs: DEFAULT_CONVERSATION_GAP_SECS,
-        });
+        );
         let app = router(state);
 
         // 2s WAV: first 1s positive, second 1s negative so HalfClipEmbedder produces orthogonal vectors.
@@ -1158,16 +1178,20 @@ mod tests {
         let state = Arc::new(AppState {
             store: Mutex::new(db),
             registry: Mutex::new(registry),
-            processor: Arc::new(PipelineProcessor::new(
+            engine: Arc::new(InProcessEngine::new(
                 WholeClipVad::default(),
                 TestTranscriber,
                 TestEmbedder,
             )),
             extraction_semaphore: Arc::new(Semaphore::new(1)),
-            clips_dir: clips_dir.clone(),
             audio_store: mem_store.clone(),
             api_token: TEST_TOKEN.to_string(),
             conversation_gap_secs: DEFAULT_CONVERSATION_GAP_SECS,
+            allowed_languages: DEFAULT_ALLOWED_LANGUAGES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            last_language: Mutex::new(None),
         });
         let app = router(state.clone());
 
@@ -1212,5 +1236,219 @@ mod tests {
             .unwrap();
         assert_eq!(deleted, 1);
         assert!(mem_store.objects.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fake_engine_ingestion_stores_segments_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeEngine::new(EngineOutput {
+            schema_version: ENGINE_SCHEMA_VERSION,
+            audio: AudioInfo {
+                duration_secs: 1.5,
+                rms: 0.2,
+                peak: 0.6,
+            },
+            is_speech: true,
+            turns: vec![Turn {
+                start_secs: 0.0,
+                end_secs: 1.5,
+                speaker_local: "SPEAKER_00".to_string(),
+                text: "Synthetic turn stored via engine boundary.".to_string(),
+                language: Some("ca".to_string()),
+                language_probability: Some(0.875),
+                embedding: Some(vec![1.0, 0.0, 0.0]),
+            }],
+        }));
+        let app = router(test_state_with_engine(dir.path().join("clips"), fake));
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "fake-clip-1")
+            .body(Body::from(make_wav_bytes()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created: Vec<TimelineEntry> =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].text, "Synthetic turn stored via engine boundary.");
+        assert_eq!(created[0].language.as_deref(), Some("ca"));
+        assert_eq!(created[0].start_secs, Some(0.0));
+        assert_eq!(created[0].end_secs, Some(1.5));
+        assert_eq!(created[0].clip_id.as_deref(), Some("fake-clip-1"));
+
+        let tl_req = Request::builder()
+            .uri("/api/timeline")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let tl_res = app.oneshot(tl_req).await.unwrap();
+        assert_eq!(tl_res.status(), StatusCode::OK);
+        let entries: Vec<TimelineEntry> =
+            serde_json::from_slice(&tl_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "Synthetic turn stored via engine boundary.");
+        assert_eq!(entries[0].language.as_deref(), Some("ca"));
+    }
+
+    #[tokio::test]
+    async fn fake_engine_non_speech_stores_nothing_and_returns_empty_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let clips_dir = dir.path().join("clips");
+        let fake = Arc::new(FakeEngine::new(EngineOutput {
+            schema_version: ENGINE_SCHEMA_VERSION,
+            audio: AudioInfo {
+                duration_secs: 0.5,
+                rms: 0.0001,
+                peak: 0.001,
+            },
+            is_speech: false,
+            turns: vec![],
+        }));
+        let state = test_state_with_engine(clips_dir.clone(), fake);
+        let app = router(state.clone());
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "fake-silent-1")
+            .body(Body::from(make_wav_bytes()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created: Vec<TimelineEntry> =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(created.is_empty());
+        assert!(!clips_dir.join("fake-silent-1.wav").exists());
+        assert!(state.store.lock().unwrap().list_clips().unwrap().is_empty());
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_timeline(None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_engine_two_turns_with_different_embeddings_create_two_clusters() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeEngine::new(EngineOutput {
+            schema_version: ENGINE_SCHEMA_VERSION,
+            audio: AudioInfo {
+                duration_secs: 2.0,
+                rms: 0.2,
+                peak: 0.5,
+            },
+            is_speech: true,
+            turns: vec![
+                Turn {
+                    start_secs: 0.0,
+                    end_secs: 1.0,
+                    speaker_local: "SPEAKER_00".to_string(),
+                    text: "First speaker synthetic turn.".to_string(),
+                    language: Some("en".to_string()),
+                    language_probability: Some(0.875),
+                    embedding: Some(vec![1.0, 0.0, 0.0]),
+                },
+                Turn {
+                    start_secs: 1.0,
+                    end_secs: 2.0,
+                    speaker_local: "SPEAKER_01".to_string(),
+                    text: "Second speaker synthetic turn.".to_string(),
+                    language: Some("en".to_string()),
+                    language_probability: Some(0.875),
+                    embedding: Some(vec![0.0, 1.0, 0.0]),
+                },
+            ],
+        }));
+        let app = router(test_state_with_engine(dir.path().join("clips"), fake));
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "fake-two-turns")
+            .body(Body::from(make_wav_bytes()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created: Vec<TimelineEntry> =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(created.len(), 2);
+        assert_ne!(created[0].cluster_id, created[1].cluster_id);
+        assert_eq!(created[0].text, "First speaker synthetic turn.");
+        assert_eq!(created[1].text, "Second speaker synthetic turn.");
+    }
+
+    #[tokio::test]
+    async fn server_passes_recent_language_as_language_hint_to_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeEngine::new(EngineOutput {
+            schema_version: ENGINE_SCHEMA_VERSION,
+            audio: AudioInfo {
+                duration_secs: 4.0,
+                rms: 0.2,
+                peak: 0.5,
+            },
+            is_speech: true,
+            turns: vec![Turn {
+                start_secs: 0.0,
+                end_secs: 4.0,
+                speaker_local: "SPEAKER_00".to_string(),
+                text: "Synthetic Spanish sentence.".to_string(),
+                language: Some("es".to_string()),
+                language_probability: Some(0.875),
+                embedding: Some(vec![1.0, 0.0, 0.0]),
+            }],
+        }));
+        let app = router(test_state_with_engine(
+            dir.path().join("clips"),
+            fake.clone(),
+        ));
+
+        let t1 = DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let t2 = DateTime::parse_from_rfc3339("2026-06-01T10:00:30Z")
+            .unwrap()
+            .timestamp_millis();
+
+        let req1 = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "lang-clip-1")
+            .header("x-captured-at-ms", t1.to_string())
+            .body(Body::from(make_wav_bytes()))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req1).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(fake.last_options().unwrap().language_hint, None);
+
+        let req2 = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "lang-clip-2")
+            .header("x-captured-at-ms", t2.to_string())
+            .body(Body::from(make_wav_bytes()))
+            .unwrap();
+        assert_eq!(
+            app.oneshot(req2).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            fake.last_options().unwrap().language_hint.as_deref(),
+            Some("es")
+        );
     }
 }
