@@ -118,6 +118,46 @@ class AsrSidecarTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_pyannote_diarizer_model_fallback_and_auth_retry(self) -> None:
+        import sys
+        import types
+        from unittest import mock
+
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        class FakeTurn:
+            def __init__(self, start: float, end: float) -> None:
+                self.start = start
+                self.end = end
+
+        class FakeAnnotation:
+            def itertracks(self, yield_label: bool = False):
+                return [(FakeTurn(0.0, 1.5), None, "SPEAKER_00")]
+
+        class FakePipelineObj:
+            def __call__(self, path: str):
+                return types.SimpleNamespace(speaker_diarization=FakeAnnotation())
+
+        class FakePipelineCls:
+            @staticmethod
+            def from_pretrained(model_id: str, **kwargs):
+                calls.append((model_id, kwargs))
+                if "token" in kwargs:
+                    raise TypeError("unexpected keyword argument 'token'")
+                if model_id == asr_server.DEFAULT_DIARIZE_MODEL:
+                    raise RuntimeError("community-1 unavailable")
+                return FakePipelineObj()
+
+        fake_mod = types.ModuleType("pyannote.audio")
+        fake_mod.Pipeline = FakePipelineCls  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"pyannote": types.ModuleType("pyannote"), "pyannote.audio": fake_mod}):
+            diarizer = asr_server.PyannoteDiarizer()
+            res = diarizer.diarize_wav(make_wav_bytes())
+
+        self.assertEqual(diarizer.model_id, asr_server.FALLBACK_DIARIZE_MODEL)
+        self.assertEqual(res["turns"], [{"start": 0.0, "end": 1.5, "speaker": "SPEAKER_00"}])
+        self.assertTrue(any(m == asr_server.FALLBACK_DIARIZE_MODEL and "use_auth_token" in kw for m, kw in calls))
+
 
 if __name__ == "__main__":
     unittest.main()

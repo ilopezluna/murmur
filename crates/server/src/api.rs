@@ -961,4 +961,102 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
     }
+
+    #[tokio::test]
+    async fn diarized_upload_persists_distinct_clusters_offsets_and_chronological_order() {
+        use crate::pipeline::{Diarizer, SpeakerTurn};
+
+        struct TwoTurnDiarizer;
+        impl Diarizer for TwoTurnDiarizer {
+            fn diarize(&self, _pcm_16khz: &[f32]) -> Result<Vec<SpeakerTurn>, PipelineError> {
+                Ok(vec![
+                    SpeakerTurn {
+                        start_secs: 0.0,
+                        end_secs: 1.0,
+                        local_label: "SPEAKER_00".into(),
+                    },
+                    SpeakerTurn {
+                        start_secs: 1.0,
+                        end_secs: 2.0,
+                        local_label: "SPEAKER_01".into(),
+                    },
+                ])
+            }
+        }
+
+        struct HalfClipEmbedder;
+        impl SpeakerEmbedder for HalfClipEmbedder {
+            fn extract_embedding(&self, pcm_16khz: &[f32]) -> Result<Embedding, PipelineError> {
+                let mean = pcm_16khz.iter().copied().sum::<f32>() / pcm_16khz.len().max(1) as f32;
+                if mean >= 0.0 {
+                    Ok(vec![1.0, 0.0, 0.0])
+                } else {
+                    Ok(vec![0.0, 1.0, 0.0])
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let registry = store.load_registry().unwrap();
+        let state = Arc::new(AppState {
+            store: Mutex::new(store),
+            registry: Mutex::new(registry),
+            processor: Arc::new(
+                PipelineProcessor::new(WholeClipVad::default(), TestTranscriber, HalfClipEmbedder)
+                    .with_diarizer(Arc::new(TwoTurnDiarizer)),
+            ),
+            extraction_semaphore: Arc::new(Semaphore::new(1)),
+            clips_dir: dir.path().join("clips"),
+            api_token: TEST_TOKEN.to_string(),
+            conversation_gap_secs: DEFAULT_CONVERSATION_GAP_SECS,
+        });
+        let app = router(state);
+
+        // 2s WAV: first 1s positive, second 1s negative so HalfClipEmbedder produces orthogonal vectors.
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: TARGET_SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        {
+            let mut writer = hound::WavWriter::new(&mut buf, spec).unwrap();
+            for _ in 0..TARGET_SAMPLE_RATE {
+                writer.write_sample(6000_i16).unwrap();
+            }
+            for _ in 0..TARGET_SAMPLE_RATE {
+                writer.write_sample(-6000_i16).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+
+        let upload_req = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "diarized-clip-1")
+            .body(Body::from(buf.into_inner()))
+            .unwrap();
+        let res = app.clone().oneshot(upload_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+
+        let tl_req = Request::builder()
+            .uri("/api/timeline")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let tl_res = app.oneshot(tl_req).await.unwrap();
+        assert_eq!(tl_res.status(), StatusCode::OK);
+        let entries: Vec<TimelineEntry> =
+            serde_json::from_slice(&tl_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0].cluster_id, entries[1].cluster_id);
+        assert_eq!(entries[0].start_secs, Some(0.0));
+        assert_eq!(entries[0].end_secs, Some(1.0));
+        assert_eq!(entries[1].start_secs, Some(1.0));
+        assert_eq!(entries[1].end_secs, Some(2.0));
+    }
 }

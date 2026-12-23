@@ -238,17 +238,24 @@ pub fn resolve_non_overlapping_turns(
 
     let mut resolved: Vec<SpeakerTurn> = Vec::with_capacity(cleaned.len());
     for mut turn in cleaned {
-        if let Some(prev) = resolved.last_mut()
-            && turn.start_secs < prev.end_secs
-        {
+        while let Some(prev) = resolved.last_mut() {
+            if turn.start_secs >= prev.end_secs {
+                break;
+            }
             let prev_len = prev.end_secs - prev.start_secs;
             let turn_len = turn.end_secs - turn.start_secs;
             if prev_len >= turn_len {
                 // Previous turn is longer: keep overlap with previous.
                 turn.start_secs = prev.end_secs;
+                break;
             } else {
                 // Current turn is longer: trim previous turn at current start.
                 prev.end_secs = turn.start_secs;
+                if prev.end_secs <= prev.start_secs {
+                    resolved.pop();
+                } else {
+                    break;
+                }
             }
         }
         if turn.end_secs > turn.start_secs {
@@ -2021,5 +2028,38 @@ mod tests {
         assert_eq!(segments[1].start_secs, Some(2.0));
         assert_eq!(segments[1].end_secs, Some(3.0));
         assert_eq!(segments[1].embedding, vec![0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn resolve_non_overlapping_turns_handles_chained_three_turn_overlap() {
+        let turns = vec![
+            SpeakerTurn {
+                start_secs: 0.0,
+                end_secs: 6.0,
+                local_label: "A".into(),
+            },
+            SpeakerTurn {
+                start_secs: 4.0,
+                end_secs: 7.0,
+                local_label: "B".into(),
+            },
+            SpeakerTurn {
+                start_secs: 5.0,
+                end_secs: 8.0,
+                local_label: "C".into(),
+            },
+        ];
+        let resolved = resolve_non_overlapping_turns(&turns, 10.0, 0.5);
+        for pair in resolved.windows(2) {
+            assert!(
+                pair[0].end_secs <= pair[1].start_secs,
+                "turns still overlap: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert_eq!(resolved.len(), 2);
+        assert_eq!((resolved[0].start_secs, resolved[0].end_secs), (0.0, 6.0));
+        assert_eq!((resolved[1].start_secs, resolved[1].end_secs), (6.0, 8.0));
     }
 }
