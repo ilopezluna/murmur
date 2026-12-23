@@ -2,6 +2,11 @@
 
 Comparison table for issue #31. This document reports numbers only: nothing in the server changed.
 
+> **Preliminary baseline, not a model decision.** 20 clips, and the references were written by
+> correcting the output of the current model (`large-v3-turbo`), which biases the comparison in its
+> favour (see Caveats). Re-run on a larger, independently transcribed golden set before drawing
+> conclusions.
+
 ## Setup
 
 - **Hardware:** Apple M1 Pro, 16 GB RAM, macOS 26.4.1 (arm64). CPU-only for faster-whisper.
@@ -13,8 +18,8 @@ Comparison table for issue #31. This document reports numbers only: nothing in t
 - **WER:** the existing `word_error_rate()` in `scripts/eval_clips.py`, unchanged (case- and
   punctuation-insensitive word-level Levenshtein).
 - **Golden set:** `data/golden_set.jsonl`, **20 clips**, 118.3 s of audio total (mean 5.9 s, one clip
-  27.8 s), labels: 9 `good` / 11 `bad`, **no `noise` clips**. Recorded on a phone at home (family,
-  children), so speech is overlapping and mixed Catalan/Spanish.
+  27.8 s), labels: 9 `good` / 11 `bad`, **no `noise` clips**. Recorded on a phone in a noisy environment,
+  so speech is overlapping and mixed Catalan/Spanish.
 - **Per-language label split:** every row carries `expected_lang: "ca"` even though about half of the
   clips are Spanish. `review_ui.py` already stores that field (language selector in the review UI);
   it is simply not being set per clip, so the per-label breakdown is a single bucket and adds nothing
@@ -59,8 +64,8 @@ WER is over the 20 labelled clips (11 `bad` + 9 `good`); `auto` means language d
 | `BSC-LT/faster-whisper-bsc-large-v3-cat` | ca | 57.4 % | 62.5 % | 7.74 | 1.31 | 0 |
 | `BSC-LT/faster-whisper-bsc-large-v3-cat` | es | 63.2 % | 69.0 % | 5.37 | 0.91 | 0 |
 
-WER above 100 % means the model emitted more words than the reference has (`I no va a mear` →
-`sí que avui t'has aixecat`), which is what the raw ratio does; it is the same function the script
+WER above 100 % means the model emitted more words than the reference has (a 5-word reference answered
+with a longer, unrelated sentence), which is what the raw ratio does; it is the same function the script
 already used, so the numbers stay comparable with earlier runs.
 
 ## Reading the timings
@@ -87,8 +92,8 @@ already used, so the numbers stay comparable with earlier runs.
 3. Both Catalan fine-tunes lose to the baseline on this set (57.4 % and 59.5 % at `ca`). They also emit
    **no punctuation and no capitalisation** (documented behaviour, "plain text without punctuation"),
    which is a visible regression for the app. Forcing `es` still transcribes Spanish acceptably
-   (`Entonces claro, no puede, está incómodo` → `no es claro no puede estar incómodo`), so the loss is
-   not a language gate: on this noisy family audio the Catalan fine-tunes are simply worse than the
+   (a short Spanish sentence comes out with a few word errors), so the loss is
+   not a language gate: on this noisy conversational audio the Catalan fine-tunes are simply worse than the
    multilingual baseline.
 4. Language auto-detection is unreliable on 1–3 s clips in every model — `turbo` guessed
    es 9 / ca 6 / en 1 / el 1 / ru 1 / id 1 / fr 1; the BSC model, being Catalan-only, guessed ca 19 /
@@ -99,18 +104,18 @@ already used, so the numbers stay comparable with earlier runs.
 
 ## Recommendation
 
-1. **Keep `ggml-large-v3-turbo` on whisper.cpp.** It has the best WER on the golden set, needs no new
-   runtime, and is the only candidate that is several times faster than real time on this hardware.
-2. **Do not switch to the Catalan fine-tunes yet.** On this data they lose 20 WER points to the
-   baseline and drop punctuation; revisit them with a golden set of clean adult Catalan speech, where
-   their broadcast-trained vocabulary should actually help.
-3. **Before concluding anything, grow the golden set**: 20 clips is below the ~30 the issue asks for,
-   the clips are family chatter with mixed Catalan/Spanish, and the `expected_lang` field is unset
-   (all `ca`). Re-running this benchmark after relabelling is cheap — the commands above are the whole
-   procedure.
+1. **Keep `ggml-large-v3-turbo` on whisper.cpp for now.** Nothing here is strong enough to justify a
+   switch, and it needs no new runtime.
+2. **Do not rule out the Catalan fine-tunes.** They were trained on clean broadcast speech and this set
+   is noisy and overlapping; the comparison is also biased towards turbo (see Caveats).
+3. **Build a larger golden set first** (>= 100 clips, independent transcription, `expected_lang` per
+   clip) and re-run the commands above. The tooling is the whole procedure.
 
 ## Caveats
 
+- **Anchoring bias:** references were produced in `review_ui.py` by correcting the stored transcript
+  (the output of `large-v3-turbo`). The 9 `good` clips are that output accepted as-is, so turbo scores
+  0 % WER on them by construction.
 - 20 labelled clips (118 s total) — **indicative only**, not statistically meaningful; a single clip
   moves the mean by ~2 WER points.
 - The reference transcripts are human-written `expected_text` from `review_ui.py`; the same reviewer
