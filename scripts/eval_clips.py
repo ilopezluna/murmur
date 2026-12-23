@@ -23,12 +23,14 @@ import json
 import math
 import re
 import sqlite3
+import statistics
 import struct
 import subprocess
 import sys
 import time
 import wave
 from pathlib import Path
+from typing import cast
 
 DETECTED_LANG_RE = re.compile(r"auto-detected language:\s*([a-zA-Z0-9_-]+)(?:\s*\(p\s*=\s*([0-9.]+)\))?")
 WORD_TOKEN_RE = re.compile(r"[^\wÀ-ÿ']+", re.UNICODE)
@@ -172,6 +174,31 @@ def run_whisper(
     }
 
 
+def run_faster_whisper(
+    model,
+    wav_path: Path,
+    lang: str,
+    beam_size: int,
+) -> dict[str, object]:
+    t0 = time.monotonic()
+    segments, info = model.transcribe(
+        str(wav_path),
+        language=None if lang == "auto" else lang,
+        beam_size=beam_size,
+        vad_filter=False,
+    )
+    text = " ".join(seg.text.strip() for seg in segments).strip()
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    return {
+        "text": text,
+        "detected_language": str(info.language).lower() if info.language else None,
+        "detected_prob": round(float(info.language_probability), 4)
+        if info.language_probability is not None
+        else None,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
 def load_recent_clips(db_path: Path, limit: int) -> list[dict[str, object]]:
     conn = sqlite3.connect(str(db_path))
     try:
@@ -212,10 +239,16 @@ def main() -> int:
         help="Optional golden_set.jsonl (from review_ui.py) to evaluate and compute WER",
     )
     parser.add_argument(
+        "--backend",
+        choices=["whisper-cli", "faster-whisper"],
+        default="whisper-cli",
+        help="Transcription backend (default: whisper-cli; faster-whisper needs scripts/requirements-eval.txt)",
+    )
+    parser.add_argument(
         "--model",
-        type=Path,
-        default=Path("./models/ggml-large-v3.bin"),
-        help="Path to GGML Whisper model for comparison",
+        default="./models/ggml-large-v3.bin",
+        help="GGML model path for whisper-cli, or a faster-whisper model id / local dir "
+        "(e.g. projecte-aina/faster-whisper-large-v3-ca-3catparla)",
     )
     parser.add_argument("--whisper-bin", default="whisper-cli", help="whisper-cli binary name or path")
     parser.add_argument(
@@ -223,7 +256,7 @@ def main() -> int:
         default="auto,ca,es",
         help="Comma-separated languages to evaluate (default: auto,ca,es)",
     )
-    parser.add_argument("--beam-size", type=int, default=5, help="Beam size for whisper-cli")
+    parser.add_argument("--beam-size", type=int, default=5, help="Beam size (both backends)")
     parser.add_argument("--prompt", default=None, help="Optional initial prompt for whisper-cli")
     parser.add_argument(
         "--limit",
@@ -250,12 +283,34 @@ def main() -> int:
             return 1
         clips = load_recent_clips(args.db, args.limit if args.limit is not None else 20)
 
-    if not args.only_stats and not args.model.exists():
-        print(
-            f"error: model not found at {args.model} (pass --model or use --only-stats)",
-            file=sys.stderr,
-        )
-        return 1
+    if not args.only_stats:
+        if args.backend == "whisper-cli":
+            if not Path(args.model).exists():
+                print(
+                    f"error: model not found at {args.model} (pass --model or use --only-stats)",
+                    file=sys.stderr,
+                )
+                return 1
+            whisper_model = Path(args.model)
+            transcribe = lambda wav, lang: run_whisper(  # noqa: E731
+                args.whisper_bin, whisper_model, wav, lang, args.beam_size, args.prompt
+            )
+        else:
+            try:
+                from faster_whisper import WhisperModel
+            except ImportError:
+                print(
+                    "error: faster-whisper is not installed "
+                    "(pip install -r scripts/requirements-eval.txt, in a venv)",
+                    file=sys.stderr,
+                )
+                return 1
+
+            # shortcut: CPU int8 only (Apple Silicon safe default); add device/compute-type flags if a GPU host appears
+            fw_model = WhisperModel(args.model, device="cpu", compute_type="int8")
+            transcribe = lambda wav, lang: run_faster_whisper(  # noqa: E731
+                fw_model, wav, lang, args.beam_size
+            )
 
     langs = [l.strip() for l in args.langs.split(",") if l.strip()]
     if not clips:
@@ -263,6 +318,10 @@ def main() -> int:
         return 0
 
     wer_totals: dict[str, list[float]] = {lang: [] for lang in langs}
+    wer_by_label: dict[tuple[str, str], list[float]] = {}
+    elapsed_s: dict[str, list[float]] = {lang: [] for lang in langs}
+    audio_s: dict[str, float] = {lang: 0.0 for lang in langs}
+    empty_outputs: dict[str, int] = {lang: 0 for lang in langs}
     noise_false_positives: dict[str, int] = {lang: 0 for lang in langs}
     noise_evaluated: dict[str, int] = {lang: 0 for lang in langs}
     noise_errors: dict[str, int] = {lang: 0 for lang in langs}
@@ -297,14 +356,10 @@ def main() -> int:
             runs: dict[str, object] = {}
             if not args.only_stats:
                 for lang in langs:
-                    res = run_whisper(
-                        args.whisper_bin,
-                        args.model,
-                        wav_path,
-                        lang,
-                        args.beam_size,
-                        args.prompt,
-                    )
+                    try:
+                        res = transcribe(wav_path, lang)
+                    except Exception as exc:  # a backend failure on one clip must not abort the run
+                        res: dict[str, object] = {"error": str(exc), "elapsed_ms": 0}
                     if "error" in res:
                         runs[lang] = res
                         if verdict == "noise":
@@ -316,6 +371,8 @@ def main() -> int:
                             wer = word_error_rate(expected_text, str(res["text"]))
                             res["wer"] = round(wer, 4)
                             wer_totals[lang].append(wer)
+                            label = str(clip.get("expected_lang") or "unlabelled")
+                            wer_by_label.setdefault((lang, label), []).append(wer)
                             wer_str = f" [WER={wer * 100:.1f}%]"
                         elif verdict == "noise":
                             noise_evaluated[lang] += 1
@@ -323,6 +380,10 @@ def main() -> int:
                                 noise_false_positives[lang] += 1
                                 wer_str = " [HALLUCINATION]"
                         runs[lang] = res
+                        elapsed_s[lang].append(cast(float, res["elapsed_ms"]) / 1000.0)
+                        audio_s[lang] += cast(float, stats["duration_s"])
+                        if not normalize_words(str(res["text"])):
+                            empty_outputs[lang] += 1
                         det = res.get("detected_language")
                         prob = res.get("detected_prob")
                         det_str = f" [det={det} p={prob:.2f}]" if det and prob is not None else (
@@ -339,10 +400,22 @@ def main() -> int:
 
     if args.golden is not None and not args.only_stats:
         print("\n=== Golden Set Summary ===")
+        print(f"  backend={args.backend} model={args.model} clips={len(clips)}")
         for lang in langs:
             scores = wer_totals[lang]
             avg_wer = (sum(scores) / len(scores) * 100.0) if scores else 0.0
-            parts = [f"avg WER={avg_wer:.1f}% (n={len(scores)})"]
+            med_wer = (statistics.median(scores) * 100.0) if scores else 0.0
+            timings = elapsed_s[lang]
+            mean_s = (sum(timings) / len(timings)) if timings else 0.0
+            rtf = (sum(timings) / audio_s[lang]) if audio_s[lang] else 0.0
+            parts = [
+                f"mean WER={avg_wer:.1f}%",
+                f"median WER={med_wer:.1f}%",
+                f"n={len(scores)}",
+                f"mean={mean_s:.2f}s/clip",
+                f"RTF={rtf:.2f}",
+                f"empty={empty_outputs[lang]}",
+            ]
             if noise_evaluated[lang] or noise_errors[lang]:
                 parts.append(
                     f"noise hallucinations={noise_false_positives[lang]}/{noise_evaluated[lang]}"
@@ -350,6 +423,9 @@ def main() -> int:
                 if noise_errors[lang]:
                     parts.append(f"noise errors={noise_errors[lang]}")
             print(f"  {lang:>6}: {', '.join(parts)}")
+        for (lang, label), scores in sorted(wer_by_label.items()):
+            avg = sum(scores) / len(scores) * 100.0
+            print(f"  {lang:>6}/label={label}: mean WER={avg:.1f}% (n={len(scores)})")
 
     if args.out:
         print(f"\nWrote JSONL report to {args.out}")

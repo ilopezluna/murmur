@@ -1,0 +1,3 @@
+faster-whisper
+# PyAV 19 dropped the `metadata_errors` kwarg that faster-whisper 1.2.1 passes to av.open()
+av<19
