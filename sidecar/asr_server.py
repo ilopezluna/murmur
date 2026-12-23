@@ -32,6 +32,8 @@ except ImportError:  # stdlib fallback remains importable without FastAPI
     Request = None  # type: ignore[assignment]
 
 DEFAULT_ASR_MODEL = "Systran/faster-whisper-large-v3-turbo"
+DEFAULT_DIARIZE_MODEL = "pyannote/speaker-diarization-community-1"
+FALLBACK_DIARIZE_MODEL = "pyannote/speaker-diarization-3.1"
 MAX_AUDIO_BYTES = 64 * 1024 * 1024
 
 
@@ -102,6 +104,56 @@ class FasterWhisperEngine:
         }
 
 
+class PyannoteDiarizer:
+    """Lazy-loads a pyannote.audio diarization pipeline (requires HF_TOKEN env var)."""
+
+    def __init__(self, model_id: str | None = None) -> None:
+        self.model_id = (
+            model_id or os.environ.get("MURMUR_DIARIZE_MODEL") or DEFAULT_DIARIZE_MODEL
+        ).strip()
+        self._pipeline: Any = None
+
+    def load(self) -> Any:
+        if self._pipeline is None:
+            from pyannote.audio import Pipeline
+
+            hf_token = (os.environ.get("HF_TOKEN") or "").strip() or None
+            candidates = [self.model_id]
+            if self.model_id == DEFAULT_DIARIZE_MODEL:
+                candidates.append(FALLBACK_DIARIZE_MODEL)
+            last_err: Exception | None = None
+            for candidate in candidates:
+                try:
+                    try:
+                        self._pipeline = Pipeline.from_pretrained(candidate, token=hf_token)
+                    except TypeError:
+                        self._pipeline = Pipeline.from_pretrained(candidate, use_auth_token=hf_token)
+                    self.model_id = candidate
+                    break
+                except Exception as exc:
+                    last_err = exc
+            if self._pipeline is None and last_err is not None:
+                raise last_err
+        return self._pipeline
+
+    def diarize_wav(self, wav_bytes: bytes) -> dict[str, Any]:
+        pipeline = self.load()
+        with tempfile.NamedTemporaryFile(prefix="murmur-diarize-", suffix=".wav", delete=True) as tmp:
+            tmp.write(wav_bytes)
+            tmp.flush()
+            diarization = pipeline(tmp.name)
+            annotation = getattr(diarization, "speaker_diarization", diarization)
+            turns = [
+                {
+                    "start": round(float(turn.start), 3),
+                    "end": round(float(turn.end), 3),
+                    "speaker": str(speaker),
+                }
+                for turn, _, speaker in annotation.itertracks(yield_label=True)
+            ]
+        return {"turns": turns}
+
+
 def validate_wav_16khz_mono(wav_bytes: bytes) -> None:
     if not wav_bytes:
         raise ValueError("empty audio body")
@@ -131,7 +183,14 @@ def handle_transcribe(
     return engine.transcribe_wav(wav_bytes, language=lang, prompt=clean_prompt)
 
 
-def make_stdlib_handler(engine: Any):
+def handle_diarize(diarizer: Any, wav_bytes: bytes) -> dict[str, Any]:
+    validate_wav_16khz_mono(wav_bytes)
+    return diarizer.diarize_wav(wav_bytes)
+
+
+def make_stdlib_handler(engine: Any, diarizer: Any = None):
+    active_diarizer = diarizer or PyannoteDiarizer()
+
     class AsrHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
             return
@@ -156,7 +215,7 @@ def make_stdlib_handler(engine: Any):
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
-            if parsed.path != "/transcribe":
+            if parsed.path not in {"/transcribe", "/diarize"}:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
             try:
@@ -168,11 +227,14 @@ def make_stdlib_handler(engine: Any):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid audio body size"})
                 return
             body = self.rfile.read(length)
-            qs = parse_qs(parsed.query)
-            language = qs.get("language", [None])[0]
-            prompt = qs.get("prompt", [None])[0]
             try:
-                result = handle_transcribe(engine, body, language=language, prompt=prompt)
+                if parsed.path == "/diarize":
+                    result = handle_diarize(active_diarizer, body)
+                else:
+                    qs = parse_qs(parsed.query)
+                    language = qs.get("language", [None])[0]
+                    prompt = qs.get("prompt", [None])[0]
+                    result = handle_transcribe(engine, body, language=language, prompt=prompt)
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
@@ -184,12 +246,13 @@ def make_stdlib_handler(engine: Any):
     return AsrHandler
 
 
-def create_app(engine: Any = None):
+def create_app(engine: Any = None, diarizer: Any = None):
     """Creates the FastAPI ASGI app for `uvicorn asr_server:app --host 127.0.0.1 --port 8090`."""
     if FastAPI is None:
         raise ImportError("fastapi is not installed")
 
     active_engine = engine or FasterWhisperEngine()
+    active_diarizer = diarizer or PyannoteDiarizer()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -198,6 +261,18 @@ def create_app(engine: Any = None):
         yield
 
     fastapi_app = FastAPI(title="murmur ASR sidecar", lifespan=lifespan)
+
+    async def _read_bounded_body(request: Request) -> bytes:
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_AUDIO_BYTES:
+                raise HTTPException(
+                    status_code=413, detail="audio payload exceeds maximum allowed size"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
 
     @fastapi_app.get("/health")
     def health() -> dict[str, Any]:
@@ -209,18 +284,19 @@ def create_app(engine: Any = None):
         language: str | None = Query(default=None),
         prompt: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        chunks: list[bytes] = []
-        total = 0
-        async for chunk in request.stream():
-            total += len(chunk)
-            if total > MAX_AUDIO_BYTES:
-                raise HTTPException(status_code=413, detail="audio payload exceeds maximum allowed size")
-            chunks.append(chunk)
-        body = b"".join(chunks)
+        body = await _read_bounded_body(request)
         try:
             return await asyncio.to_thread(
                 handle_transcribe, active_engine, body, language=language, prompt=prompt
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @fastapi_app.post("/diarize")
+    async def diarize(request: Request) -> dict[str, Any]:
+        body = await _read_bounded_body(request)
+        try:
+            return await asyncio.to_thread(handle_diarize, active_diarizer, body)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

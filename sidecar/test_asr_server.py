@@ -44,13 +44,26 @@ class StubEngine:
         }
 
 
+class StubDiarizer:
+    def diarize_wav(self, wav_bytes: bytes) -> dict[str, object]:
+        return {
+            "turns": [
+                {"start": 0.0, "end": 1.2, "speaker": "SPEAKER_00"},
+                {"start": 1.3, "end": 2.5, "speaker": "SPEAKER_01"},
+            ]
+        }
+
+
 class AsrSidecarTest(unittest.TestCase):
     def test_default_model_is_large_v3_turbo(self) -> None:
         self.assertEqual(asr_server.DEFAULT_ASR_MODEL, "Systran/faster-whisper-large-v3-turbo")
 
     def test_health_and_transcribe_over_http(self) -> None:
         engine = StubEngine()
-        server = ThreadingHTTPServer(("127.0.0.1", 0), asr_server.make_stdlib_handler(engine))
+        diarizer = StubDiarizer()
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), asr_server.make_stdlib_handler(engine, diarizer=diarizer)
+        )
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -76,6 +89,20 @@ class AsrSidecarTest(unittest.TestCase):
             self.assertEqual(len(body["segments"]), 1)
             self.assertEqual(engine.calls, [(len(wav), "ca", None)])
 
+            # POST /diarize returns speaker turns for valid WAV.
+            diarize_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/diarize",
+                data=wav,
+                headers={"Content-Type": "audio/wav"},
+                method="POST",
+            )
+            with urllib.request.urlopen(diarize_req) as resp:
+                self.assertEqual(resp.status, 200)
+                diarized = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(len(diarized["turns"]), 2)
+            self.assertEqual(diarized["turns"][0]["speaker"], "SPEAKER_00")
+            self.assertEqual(diarized["turns"][1]["speaker"], "SPEAKER_01")
+
             # Non-WAV and truncated WAV headers must both return 400.
             for bad_payload in (b"not-a-wav", b"RIFF"):
                 bad_req = urllib.request.Request(
@@ -90,6 +117,46 @@ class AsrSidecarTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_pyannote_diarizer_model_fallback_and_auth_retry(self) -> None:
+        import sys
+        import types
+        from unittest import mock
+
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        class FakeTurn:
+            def __init__(self, start: float, end: float) -> None:
+                self.start = start
+                self.end = end
+
+        class FakeAnnotation:
+            def itertracks(self, yield_label: bool = False):
+                return [(FakeTurn(0.0, 1.5), None, "SPEAKER_00")]
+
+        class FakePipelineObj:
+            def __call__(self, path: str):
+                return types.SimpleNamespace(speaker_diarization=FakeAnnotation())
+
+        class FakePipelineCls:
+            @staticmethod
+            def from_pretrained(model_id: str, **kwargs):
+                calls.append((model_id, kwargs))
+                if "token" in kwargs:
+                    raise TypeError("unexpected keyword argument 'token'")
+                if model_id == asr_server.DEFAULT_DIARIZE_MODEL:
+                    raise RuntimeError("community-1 unavailable")
+                return FakePipelineObj()
+
+        fake_mod = types.ModuleType("pyannote.audio")
+        fake_mod.Pipeline = FakePipelineCls  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"pyannote": types.ModuleType("pyannote"), "pyannote.audio": fake_mod}):
+            diarizer = asr_server.PyannoteDiarizer()
+            res = diarizer.diarize_wav(make_wav_bytes())
+
+        self.assertEqual(diarizer.model_id, asr_server.FALLBACK_DIARIZE_MODEL)
+        self.assertEqual(res["turns"], [{"start": 0.0, "end": 1.5, "speaker": "SPEAKER_00"}])
+        self.assertTrue(any(m == asr_server.FALLBACK_DIARIZE_MODEL and "use_auth_token" in kw for m, kw in calls))
 
 
 if __name__ == "__main__":

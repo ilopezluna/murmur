@@ -54,6 +54,8 @@ MURMUR_ASR_MODEL=Systran/faster-whisper-large-v3-turbo \
 ```
 
 Then start `murmur-server` with `MURMUR_ASR_URL=http://127.0.0.1:8090`.
+
+To also enable within-clip speaker diarization (`POST /diarize`), accept the Hugging Face licence for `pyannote/speaker-diarization-community-1` (or `pyannote/speaker-diarization-3.1`), export `HF_TOKEN=<your-token>` (never commit tokens) when starting the sidecar, and start `murmur-server` with `MURMUR_DIARIZE_URL=http://127.0.0.1:8090`. When `MURMUR_DIARIZE_URL` is unset, a no-op diarizer keeps the existing whole-clip behavior.
 - `MURMUR_WHISPER_LANGUAGES=ca,es,en` (default): restricts auto-detected languages to this allow-list (re-transcribing with the first/primary language if `-l auto` drifts outside it). Set a single code (e.g. `ca`) to force that language directly.
 - `MURMUR_WHISPER_PROMPT`: optional initial vocabulary/orthography prompt passed to Whisper.
 - `MURMUR_VAD_MODEL=./models/ggml-silero-v6.2.0.bin`: enables `whisper-cli`'s built-in Silero VAD (`--vad`).

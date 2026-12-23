@@ -282,10 +282,11 @@ where
         .map_err(|_| ApiError::Internal("extraction semaphore closed".to_string()))?;
     let processor = state.processor.clone();
     let temp_path = temp_file.path().to_path_buf();
-    let (items, audio_stats) =
-        tokio::task::spawn_blocking(move || processor.extract_segments_with_stats(&temp_path))
-            .await
-            .map_err(|e| ApiError::Internal(format!("pipeline worker panicked: {e}")))??;
+    let (extracted, audio_stats) = tokio::task::spawn_blocking(move || {
+        processor.extract_diarized_segments_with_stats(&temp_path)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("pipeline worker panicked: {e}")))??;
     drop(_permit);
 
     if capture_meta.duration_ms.is_none() {
@@ -296,13 +297,22 @@ where
         capture_meta.mean_rms = Some(audio_stats.rms as f64);
     }
 
-    if items.is_empty() {
+    if extracted.is_empty() {
         eprintln!(
             "[api] POST /api/clips clip_id={clip_id} bytes={} segments=0 (discarded)",
             body.len()
         );
         return Ok((StatusCode::CREATED, Json(Vec::new())));
     }
+
+    let items: Vec<(String, murmur_core::speaker::Embedding)> = extracted
+        .iter()
+        .map(|s| (s.text.clone(), s.embedding.clone()))
+        .collect();
+    let offsets: Vec<(Option<f32>, Option<f32>)> = extracted
+        .iter()
+        .map(|s| (s.start_secs, s.end_secs))
+        .collect();
 
     let mut store = state
         .store
@@ -337,11 +347,12 @@ where
     };
     let clip_tuple = clip_meta.as_ref().map(|(id, p)| (*id, p.as_str()));
 
-    let segments = match store.record_clip_batch_with_meta(
+    let segments = match store.record_clip_batch_with_meta_and_offsets(
         &mut registry,
         Some(&clip_id),
         clip_tuple,
         &items,
+        &offsets,
         recorded_at,
         &capture_meta,
     ) {
@@ -360,10 +371,12 @@ where
 
     let entries: Vec<TimelineEntry> = segments
         .into_iter()
-        .map(|seg| {
+        .enumerate()
+        .map(|(idx, seg)| {
             let (label, _) = registry
                 .segment_attribution(seg.id)
                 .unwrap_or((&seg.cluster_id, None));
+            let (start_secs, end_secs) = offsets.get(idx).copied().unwrap_or((None, None));
             TimelineEntry {
                 id: seg.id,
                 cluster_id: seg.cluster_id.clone(),
@@ -373,6 +386,8 @@ where
                 recorded_at: recorded_at.to_rfc3339_opts(SecondsFormat::Millis, true),
                 captured_at: captured_at_str.clone(),
                 clip_id: keep_audio.then(|| clip_id.clone()),
+                start_secs,
+                end_secs,
             }
         })
         .collect();
@@ -945,5 +960,103 @@ mod tests {
             app.oneshot(bad_req).await.unwrap().status(),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[tokio::test]
+    async fn diarized_upload_persists_distinct_clusters_offsets_and_chronological_order() {
+        use crate::pipeline::{Diarizer, SpeakerTurn};
+
+        struct TwoTurnDiarizer;
+        impl Diarizer for TwoTurnDiarizer {
+            fn diarize(&self, _pcm_16khz: &[f32]) -> Result<Vec<SpeakerTurn>, PipelineError> {
+                Ok(vec![
+                    SpeakerTurn {
+                        start_secs: 0.0,
+                        end_secs: 1.0,
+                        local_label: "SPEAKER_00".into(),
+                    },
+                    SpeakerTurn {
+                        start_secs: 1.0,
+                        end_secs: 2.0,
+                        local_label: "SPEAKER_01".into(),
+                    },
+                ])
+            }
+        }
+
+        struct HalfClipEmbedder;
+        impl SpeakerEmbedder for HalfClipEmbedder {
+            fn extract_embedding(&self, pcm_16khz: &[f32]) -> Result<Embedding, PipelineError> {
+                let mean = pcm_16khz.iter().copied().sum::<f32>() / pcm_16khz.len().max(1) as f32;
+                if mean >= 0.0 {
+                    Ok(vec![1.0, 0.0, 0.0])
+                } else {
+                    Ok(vec![0.0, 1.0, 0.0])
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let registry = store.load_registry().unwrap();
+        let state = Arc::new(AppState {
+            store: Mutex::new(store),
+            registry: Mutex::new(registry),
+            processor: Arc::new(
+                PipelineProcessor::new(WholeClipVad::default(), TestTranscriber, HalfClipEmbedder)
+                    .with_diarizer(Arc::new(TwoTurnDiarizer)),
+            ),
+            extraction_semaphore: Arc::new(Semaphore::new(1)),
+            clips_dir: dir.path().join("clips"),
+            api_token: TEST_TOKEN.to_string(),
+            conversation_gap_secs: DEFAULT_CONVERSATION_GAP_SECS,
+        });
+        let app = router(state);
+
+        // 2s WAV: first 1s positive, second 1s negative so HalfClipEmbedder produces orthogonal vectors.
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: TARGET_SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        {
+            let mut writer = hound::WavWriter::new(&mut buf, spec).unwrap();
+            for _ in 0..TARGET_SAMPLE_RATE {
+                writer.write_sample(6000_i16).unwrap();
+            }
+            for _ in 0..TARGET_SAMPLE_RATE {
+                writer.write_sample(-6000_i16).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+
+        let upload_req = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "diarized-clip-1")
+            .body(Body::from(buf.into_inner()))
+            .unwrap();
+        let res = app.clone().oneshot(upload_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+
+        let tl_req = Request::builder()
+            .uri("/api/timeline")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let tl_res = app.oneshot(tl_req).await.unwrap();
+        assert_eq!(tl_res.status(), StatusCode::OK);
+        let entries: Vec<TimelineEntry> =
+            serde_json::from_slice(&tl_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0].cluster_id, entries[1].cluster_id);
+        assert_eq!(entries[0].start_secs, Some(0.0));
+        assert_eq!(entries[0].end_secs, Some(1.0));
+        assert_eq!(entries[1].start_secs, Some(1.0));
+        assert_eq!(entries[1].end_secs, Some(2.0));
     }
 }

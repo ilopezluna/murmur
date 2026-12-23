@@ -34,7 +34,7 @@ pub struct ClipCaptureMetadata {
 }
 
 /// Timeline row returned by SQLite queries with resolved speaker attribution.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TimelineEntry {
     pub id: usize,
     pub cluster_id: String,
@@ -45,6 +45,10 @@ pub struct TimelineEntry {
     #[serde(default)]
     pub captured_at: Option<String>,
     pub clip_id: Option<String>,
+    #[serde(default)]
+    pub start_secs: Option<f32>,
+    #[serde(default)]
+    pub end_secs: Option<f32>,
 }
 
 /// Authoritative SQLite store backing `murmur-server`.
@@ -120,6 +124,8 @@ impl SqliteStore {
         self.ensure_column("audio_clips", "tz_offset_minutes", "INTEGER")?;
         self.ensure_column("segments", "captured_at", "TEXT")?;
         self.ensure_column("segments", "duration_ms", "INTEGER")?;
+        self.ensure_column("segments", "start_secs", "REAL")?;
+        self.ensure_column("segments", "end_secs", "REAL")?;
         Ok(())
     }
 
@@ -240,6 +246,30 @@ impl SqliteStore {
         recorded_at: DateTime<Utc>,
         meta: &ClipCaptureMetadata,
     ) -> Result<Vec<TranscriptSegment>, DbError> {
+        let offsets = vec![(None, None); items.len()];
+        self.record_clip_batch_with_meta_and_offsets(
+            registry,
+            processed_clip_id,
+            clip,
+            items,
+            &offsets,
+            recorded_at,
+            meta,
+        )
+    }
+
+    /// Like `record_clip_batch_with_meta`, also storing per-segment diarization offsets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_clip_batch_with_meta_and_offsets(
+        &mut self,
+        registry: &mut SpeakerRegistry,
+        processed_clip_id: Option<&str>,
+        clip: Option<(&str, &str)>,
+        items: &[(String, Embedding)],
+        offsets: &[(Option<f32>, Option<f32>)],
+        recorded_at: DateTime<Utc>,
+        meta: &ClipCaptureMetadata,
+    ) -> Result<Vec<TranscriptSegment>, DbError> {
         let batch = registry.plan_batch(items)?;
         let tx = self.conn.transaction()?;
         let recorded_str = recorded_at.to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -289,10 +319,11 @@ impl SqliteStore {
         }
 
         let clip_ref = clip.map(|(id, _)| id);
-        for seg in &batch.segments {
+        for (idx, seg) in batch.segments.iter().enumerate() {
+            let (start_secs, end_secs) = offsets.get(idx).copied().unwrap_or((None, None));
             tx.execute(
-                "INSERT INTO segments (id, cluster_id, text, suggested_name, clip_id, recorded_at, captured_at, duration_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO segments (id, cluster_id, text, suggested_name, clip_id, recorded_at, captured_at, duration_ms, start_secs, end_secs)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     seg.id as i64,
                     seg.cluster_id,
@@ -302,6 +333,8 @@ impl SqliteStore {
                     recorded_str,
                     captured_str,
                     meta.duration_ms,
+                    start_secs.map(f64::from),
+                    end_secs.map(f64::from),
                 ],
             )?;
         }
@@ -479,17 +512,21 @@ impl SqliteStore {
             "SELECT seg.id, seg.cluster_id, COALESCE(spk.display_name, seg.cluster_id) AS speaker_label,
                     seg.suggested_name, seg.text, seg.recorded_at,
                     COALESCE(seg.captured_at, ac.captured_at) AS captured_at,
-                    seg.clip_id
+                    seg.clip_id, seg.start_secs, seg.end_secs
              FROM segments seg
              JOIN speakers spk ON spk.id = seg.cluster_id
              LEFT JOIN audio_clips ac ON ac.id = seg.clip_id
              WHERE (?1 IS NULL OR COALESCE(spk.display_name, seg.cluster_id) = ?1)
-             ORDER BY COALESCE(seg.captured_at, ac.captured_at, seg.recorded_at) DESC, seg.id DESC
+             ORDER BY COALESCE(seg.captured_at, ac.captured_at, seg.recorded_at) DESC,
+                      seg.start_secs ASC,
+                      seg.id DESC
              LIMIT ?2 OFFSET ?3",
         )?;
         let rows = stmt
             .query_map(params![speaker_filter, sql_limit, sql_offset], |row| {
                 let id: i64 = row.get(0)?;
+                let start_secs: Option<f64> = row.get(8)?;
+                let end_secs: Option<f64> = row.get(9)?;
                 Ok(TimelineEntry {
                     id: id as usize,
                     cluster_id: row.get(1)?,
@@ -499,6 +536,8 @@ impl SqliteStore {
                     recorded_at: row.get(5)?,
                     captured_at: row.get(6)?,
                     clip_id: row.get(7)?,
+                    start_secs: start_secs.map(|v| v as f32),
+                    end_secs: end_secs.map(|v| v as f32),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
