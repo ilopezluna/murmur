@@ -12,6 +12,8 @@ use murmur_core::speaker::{
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 
+use crate::storage::{AudioStore, LocalDiskStore};
+
 #[derive(Debug, Error)]
 pub enum DbError {
     #[error("sqlite error: {0}")]
@@ -666,14 +668,29 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Retries any pending deletions and expires clips exceeding the retention policy.
+    /// Retries any pending deletions and expires clips exceeding the retention policy (local disk).
     pub fn run_retention_cleanup(&mut self, now: DateTime<Utc>) -> Result<usize, DbError> {
+        let disk = LocalDiskStore::new(Path::new(""));
+        self.run_retention_cleanup_with_store(now, &disk)
+    }
+
+    /// Retries any pending deletions and expires clips exceeding the retention policy via `audio_store`.
+    pub fn run_retention_cleanup_with_store(
+        &mut self,
+        now: DateTime<Utc>,
+        audio_store: &dyn AudioStore,
+    ) -> Result<usize, DbError> {
         let mut deleted = 0;
 
         for (id, path) in self.list_pending_deletions()? {
-            if remove_file_if_exists(Path::new(&path)) {
-                self.confirm_clip_deleted(&id)?;
-                deleted += 1;
+            match audio_store.delete(&id, Some(&path)) {
+                Ok(()) => {
+                    self.confirm_clip_deleted(&id)?;
+                    deleted += 1;
+                }
+                Err(err) => {
+                    eprintln!("warning: failed to remove expired clip {id}: {err}");
+                }
             }
         }
 
@@ -682,9 +699,14 @@ impl SqliteStore {
         let eval = policy.evaluate(&clips, now);
         if !eval.expired_ids.is_empty() {
             for (id, path) in self.mark_clips_for_deletion(&eval.expired_ids)? {
-                if remove_file_if_exists(Path::new(&path)) {
-                    self.confirm_clip_deleted(&id)?;
-                    deleted += 1;
+                match audio_store.delete(&id, Some(&path)) {
+                    Ok(()) => {
+                        self.confirm_clip_deleted(&id)?;
+                        deleted += 1;
+                    }
+                    Err(err) => {
+                        eprintln!("warning: failed to remove expired clip {id}: {err}");
+                    }
                 }
             }
         }
@@ -734,17 +756,6 @@ impl SqliteStore {
         )?;
         tx.commit()?;
         Ok(())
-    }
-}
-
-fn remove_file_if_exists(path: &Path) -> bool {
-    match std::fs::remove_file(path) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(e) => {
-            eprintln!("warning: failed to remove expired clip {}: {e}", path.display());
-            false
-        }
     }
 }
 
