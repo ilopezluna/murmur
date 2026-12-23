@@ -322,6 +322,7 @@ def main() -> int:
     elapsed_s: dict[str, list[float]] = {lang: [] for lang in langs}
     audio_s: dict[str, float] = {lang: 0.0 for lang in langs}
     empty_outputs: dict[str, int] = {lang: 0 for lang in langs}
+    run_errors: dict[str, int] = {lang: 0 for lang in langs}
     noise_false_positives: dict[str, int] = {lang: 0 for lang in langs}
     noise_evaluated: dict[str, int] = {lang: 0 for lang in langs}
     noise_errors: dict[str, int] = {lang: 0 for lang in langs}
@@ -362,6 +363,7 @@ def main() -> int:
                         res: dict[str, object] = {"error": str(exc), "elapsed_ms": 0}
                     if "error" in res:
                         runs[lang] = res
+                        run_errors[lang] += 1
                         if verdict == "noise":
                             noise_errors[lang] += 1
                         print(f"  {lang:>6}: ERROR ({res['error']})")
@@ -403,18 +405,17 @@ def main() -> int:
         print(f"  backend={args.backend} model={args.model} clips={len(clips)}")
         for lang in langs:
             scores = wer_totals[lang]
-            avg_wer = (sum(scores) / len(scores) * 100.0) if scores else 0.0
-            med_wer = (statistics.median(scores) * 100.0) if scores else 0.0
             timings = elapsed_s[lang]
             mean_s = (sum(timings) / len(timings)) if timings else 0.0
             rtf = (sum(timings) / audio_s[lang]) if audio_s[lang] else 0.0
             parts = [
-                f"mean WER={avg_wer:.1f}%",
-                f"median WER={med_wer:.1f}%",
+                f"mean WER={sum(scores) / len(scores) * 100.0:.1f}%" if scores else "mean WER=n/a",
+                f"median WER={statistics.median(scores) * 100.0:.1f}%" if scores else "median WER=n/a",
                 f"n={len(scores)}",
                 f"mean={mean_s:.2f}s/clip",
                 f"RTF={rtf:.2f}",
                 f"empty={empty_outputs[lang]}",
+                f"errors={run_errors[lang]}",
             ]
             if noise_evaluated[lang] or noise_errors[lang]:
                 parts.append(
@@ -426,6 +427,10 @@ def main() -> int:
         for (lang, label), scores in sorted(wer_by_label.items()):
             avg = sum(scores) / len(scores) * 100.0
             print(f"  {lang:>6}/label={label}: mean WER={avg:.1f}% (n={len(scores)})")
+
+    if not args.only_stats and not any(elapsed_s.values()):
+        print("error: no clip was transcribed successfully", file=sys.stderr)
+        return 1
 
     if args.out:
         print(f"\nWrote JSONL report to {args.out}")
