@@ -124,7 +124,10 @@ object AndroidMediaCodecOpusBackend : OpusCodecBackend {
                     }
                 }
             }
-            muxerStarted && outputFile.exists() && outputFile.length() > 0L
+            if (!muxerStarted) return false
+            muxer.stop()
+            muxerStarted = false
+            outputFile.exists() && outputFile.length() > 0L
         } catch (_: Throwable) {
             false
         } finally {
@@ -147,19 +150,25 @@ class OpusEncoder(
     private val bitrateBps: Int = TARGET_BITRATE_BPS,
 ) {
     fun writeClip(clipsDir: File, clipId: String, samples: ShortArray): File {
-        val opusFile = File(clipsDir, "$clipId.opus")
+        val opusTmp = File(clipsDir, "$clipId.opus.tmp")
+        val opusFinal = File(clipsDir, "$clipId.opus")
         val encoded = runCatching {
-            backend.encodePcm16ToOggOpus(samples, SAMPLE_RATE, bitrateBps, opusFile)
+            backend.encodePcm16ToOggOpus(samples, SAMPLE_RATE, bitrateBps, opusTmp)
         }.getOrDefault(false)
 
-        if (encoded && opusFile.exists() && opusFile.length() > 0L) {
-            return opusFile
+        if (encoded && opusTmp.exists() && opusTmp.length() > 0L && opusTmp.renameTo(opusFinal)) {
+            return opusFinal
         }
 
-        opusFile.delete()
-        val wavFile = File(clipsDir, "$clipId.wav")
-        WavWriter.writePcm16(wavFile, samples)
-        return wavFile
+        opusTmp.delete()
+        val wavTmp = File(clipsDir, "$clipId.wav.tmp")
+        val wavFinal = File(clipsDir, "$clipId.wav")
+        WavWriter.writePcm16(wavTmp, samples)
+        if (!wavTmp.renameTo(wavFinal)) {
+            wavTmp.delete()
+            WavWriter.writePcm16(wavFinal, samples)
+        }
+        return wavFinal
     }
 
     companion object {

@@ -22,11 +22,13 @@ import argparse
 import json
 import math
 import re
+import shutil
 import sqlite3
 import statistics
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import wave
 from pathlib import Path
@@ -67,13 +69,55 @@ def load_golden_clips(golden_path: Path, limit: int | None) -> list[dict[str, ob
     return records[:limit] if limit is not None else records
 
 
+def _decode_to_pcm16_16khz(path: Path) -> bytes | None:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        proc = subprocess.run(
+            [ffmpeg, "-v", "error", "-i", str(path), "-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1"],
+            capture_output=True,
+            check=False,
+        )
+        return proc.stdout if proc.returncode == 0 else None
+    afconvert = shutil.which("afconvert")
+    if afconvert:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
+            proc = subprocess.run(
+                [afconvert, "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(path), tmp.name],
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return None
+            raw_wav = Path(tmp.name).read_bytes()
+            idx = raw_wav.find(b"data")
+            if idx != -1 and idx + 8 <= len(raw_wav):
+                size = struct.unpack_from("<I", raw_wav, idx + 4)[0]
+                return raw_wav[idx + 8 : idx + 8 + size]
+    return None
+
+
 def wav_stats(path: Path) -> dict[str, object]:
-    with wave.open(str(path), "rb") as wf:
-        channels = wf.getnchannels()
-        sampwidth = wf.getsampwidth()
-        framerate = wf.getframerate()
-        nframes = wf.getnframes()
-        raw = wf.readframes(nframes)
+    try:
+        with wave.open(str(path), "rb") as wf:
+            channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            nframes = wf.getnframes()
+            raw = wf.readframes(nframes)
+    except wave.Error:
+        pcm = _decode_to_pcm16_16khz(path)
+        if pcm is None:
+            return {
+                "duration_s": 0.0,
+                "rms": None,
+                "peak": None,
+                "sample_rate": 0,
+                "channels": 0,
+                "bits_per_sample": 0,
+            }
+        channels, sampwidth, framerate = 1, 2, 16000
+        nframes = len(pcm) // 2
+        raw = pcm
 
     duration_s = round(nframes / framerate, 2) if framerate else 0.0
     if nframes == 0 or framerate == 0:

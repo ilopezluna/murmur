@@ -174,13 +174,16 @@ pub fn decode_audio_16khz_mono(path: &Path) -> Result<Vec<f32>, PipelineError> {
     }
 }
 
+/// Maximum decoded audio duration accepted from compressed uploads (36 minutes at 16 kHz,
+/// matching the 64 MiB WAV upload cap and preventing decompression-bomb OOMs).
+pub const MAX_DECODED_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 36 * 60;
+
 fn decode_compressed_16khz_mono(path: &Path) -> Result<Vec<f32>, PipelineError> {
+    use std::io::Read;
+    use std::process::Stdio;
+
     match Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-i",
-        ])
+        .args(["-v", "error", "-i"])
         .arg(path)
         .args([
             "-ar",
@@ -191,17 +194,40 @@ fn decode_compressed_16khz_mono(path: &Path) -> Result<Vec<f32>, PipelineError> 
             "f32le",
             "pipe:1",
         ])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
     {
-        Ok(output) => {
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
+        Ok(mut child) => {
+            let max_bytes = MAX_DECODED_SAMPLES * 4;
+            let mut raw = Vec::new();
+            let stdout = child.stdout.take().ok_or_else(|| {
+                PipelineError::UnsupportedFormat("failed to capture ffmpeg stdout".to_string())
+            })?;
+            stdout
+                .take((max_bytes + 4) as u64)
+                .read_to_end(&mut raw)?;
+
+            if raw.len() > max_bytes {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PipelineError::UnsupportedFormat(
+                    "decoded audio exceeds maximum allowed duration".to_string(),
+                ));
+            }
+
+            let status = child.wait()?;
+            if !status.success() {
+                let mut stderr = String::new();
+                if let Some(mut err_pipe) = child.stderr.take() {
+                    let _ = err_pipe.read_to_string(&mut stderr);
+                }
                 return Err(PipelineError::UnsupportedFormat(format!(
                     "ffmpeg decode failed: {}",
                     stderr.trim()
                 )));
             }
-            let (chunks, rem) = output.stdout.as_chunks::<4>();
+            let (chunks, rem) = raw.as_chunks::<4>();
             if !rem.is_empty() {
                 return Err(PipelineError::UnsupportedFormat(
                     "ffmpeg returned misaligned f32le PCM output".to_string(),
@@ -234,6 +260,12 @@ fn decode_compressed_16khz_mono(path: &Path) -> Result<Vec<f32>, PipelineError> 
                     "afconvert decode failed (install ffmpeg for full Opus/M4A support): {}",
                     stderr.trim()
                 )));
+            }
+            let max_wav_bytes = (MAX_DECODED_SAMPLES as u64) * 2 + 1024;
+            if std::fs::metadata(tmp.path())?.len() > max_wav_bytes {
+                return Err(PipelineError::UnsupportedFormat(
+                    "decoded audio exceeds maximum allowed duration".to_string(),
+                ));
             }
             decode_wav_16khz_mono(tmp.path())
         }
