@@ -15,21 +15,21 @@ class CaptureServiceTest {
         val dir = tempFolder.newFolder("pending_clips")
         val names = listOf(
             "2026-12-22T10-00-00Z_a.wav",
-            "2026-12-22T10-01-00Z_b.wav",
+            "2026-12-22T10-01-00Z_b.opus",
             "2026-12-22T10-02-00Z_c.wav",
-            "2026-12-22T10-03-00Z_d.wav",
+            "2026-12-22T10-03-00Z_d.opus",
         )
-        names.forEach { File(dir, it).writeText("wav") }
+        names.forEach { File(dir, it).writeText("audio") }
         File(dir, "keep.tmp").writeText("ignored")
 
         CaptureService.enforcePendingClipLimit(dir, maxChunksToKeep = 2)
 
-        val remainingWavs = dir.listFiles { f -> f.extension == "wav" }
+        val remaining = dir.listFiles { f -> OpusEncoder.isSupportedClipFile(f) }
             ?.map { it.name }
             ?.sorted()
         assertEquals(
-            listOf("2026-12-22T10-02-00Z_c.wav", "2026-12-22T10-03-00Z_d.wav"),
-            remainingWavs,
+            listOf("2026-12-22T10-02-00Z_c.wav", "2026-12-22T10-03-00Z_d.opus"),
+            remaining,
         )
         assertEquals(true, File(dir, "keep.tmp").exists())
     }

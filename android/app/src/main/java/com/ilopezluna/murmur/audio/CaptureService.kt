@@ -123,11 +123,13 @@ class CaptureService : Service() {
         }
     }
 
+    private val clipEncoder = OpusEncoder()
+
     private fun saveClip(clipsDir: File, samples: ShortArray) {
         enforcePendingClipLimit(clipsDir, MAX_PENDING_CHUNKS - 1)
         val timestamp = Instant.now().toString().replace(":", "-")
-        val file = File(clipsDir, "${timestamp}_${UUID.randomUUID()}.wav")
-        WavWriter.writePcm16(file, samples)
+        val clipId = "${timestamp}_${UUID.randomUUID()}"
+        clipEncoder.writeClip(clipsDir, clipId, samples)
         refreshPendingCount(clipsDir)
         requestAutoSync(applicationContext)
     }
@@ -227,7 +229,7 @@ class CaptureService : Service() {
 
                 var backoffMs = 0L
                 val hasMoreWork = syncMutex.withLock {
-                    val files = clipsDir.listFiles { f -> f.isFile && f.extension == "wav" }
+                    val files = clipsDir.listFiles { f -> OpusEncoder.isSupportedClipFile(f) }
                         ?.sortedBy { it.name }
                         ?: emptyList()
                     if (files.isEmpty()) {
@@ -260,7 +262,7 @@ class CaptureService : Service() {
         }
 
         internal fun refreshPendingCount(clipsDir: File) {
-            val count = clipsDir.listFiles { f -> f.isFile && f.extension == "wav" }?.size ?: 0
+            val count = clipsDir.listFiles { f -> OpusEncoder.isSupportedClipFile(f) }?.size ?: 0
             pendingClipCount.value = count
         }
 
@@ -272,11 +274,11 @@ class CaptureService : Service() {
         }
 
         /**
-         * Drops oldest `.wav` clips (sorted by ISO-8601 timestamp filename) so the
+         * Drops oldest audio clips (sorted by ISO-8601 timestamp filename) so the
          * pending queue never exceeds [maxChunksToKeep] files.
          */
         internal fun enforcePendingClipLimit(clipsDir: File, maxChunksToKeep: Int) {
-            val existing = clipsDir.listFiles { f -> f.isFile && f.extension == "wav" }
+            val existing = clipsDir.listFiles { f -> OpusEncoder.isSupportedClipFile(f) }
                 ?.sortedBy { it.name }
                 ?: return
             val excess = existing.size - maxChunksToKeep.coerceAtLeast(0)

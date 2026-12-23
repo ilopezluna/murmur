@@ -1,5 +1,6 @@
 package com.ilopezluna.murmur.network
 
+import com.ilopezluna.murmur.audio.OpusEncoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -44,7 +45,6 @@ class MurmurApiClient(
         .build(),
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
-    private val wavMediaType = "audio/wav".toMediaType()
 
     private fun normalizeSecureBaseUrl(baseUrl: String): String {
         val trimmed = baseUrl.trim().trimEnd('/')
@@ -63,11 +63,12 @@ class MurmurApiClient(
             runCatching {
                 val safeBase = normalizeSecureBaseUrl(baseUrl)
                 val clipId = file.nameWithoutExtension
+                val mediaType = clipContentType(file).toMediaType()
                 val request = Request.Builder()
                     .url("$safeBase/api/clips")
                     .header("Authorization", "Bearer ${token.trim()}")
                     .header("x-clip-id", clipId)
-                    .post(file.asRequestBody(wavMediaType))
+                    .post(file.asRequestBody(mediaType))
                     .build()
 
                 client.newCall(request).execute().use { response ->
@@ -85,7 +86,7 @@ class MurmurApiClient(
     suspend fun syncPendingClips(baseUrl: String, token: String, clipsDir: File): Result<Int> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val files = clipsDir.listFiles { f -> f.extension == "wav" }
+                val files = clipsDir.listFiles { f -> OpusEncoder.isSupportedClipFile(f) }
                     ?.sortedBy { it.name }
                     ?: emptyList()
                 var uploaded = 0
@@ -213,6 +214,12 @@ class MurmurApiClient(
         const val DEFAULT_PAGE_SIZE = 20
         // Server caps GET /api/timeline at 200; requesting pageSize + 1 needs pageSize <= 199.
         const val MAX_PAGE_SIZE = 199
+
+        internal fun clipContentType(file: File): String = when (file.extension.lowercase()) {
+            "opus", "ogg" -> "audio/ogg"
+            "m4a", "mp4" -> "audio/mp4"
+            else -> "audio/wav"
+        }
 
         internal data class PageQueryParams(
             val page: Int,

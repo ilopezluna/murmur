@@ -18,7 +18,8 @@ use tokio::sync::Semaphore;
 
 use crate::db::{DbError, SqliteStore, TimelineEntry};
 use crate::pipeline::{
-    PipelineError, PipelineProcessor, SpeakerEmbedder, Transcriber, VoiceActivityDetector,
+    AudioFormat, PipelineError, PipelineProcessor, SpeakerEmbedder, Transcriber,
+    VoiceActivityDetector,
 };
 
 /// Maximum WAV payload accepted by `POST /api/clips` (64 MiB, ~34 min at 16 kHz mono PCM16).
@@ -189,6 +190,15 @@ where
         return Err(ApiError::BadRequest("empty audio payload".to_string()));
     }
 
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let audio_format = AudioFormat::detect(content_type, &body).ok_or_else(|| {
+        ApiError::BadRequest(
+            "unsupported audio format (expected WAV, Ogg Opus, or M4A)".to_string(),
+        )
+    })?;
+
     let now = Utc::now();
     let clip_id = match headers.get("x-clip-id").and_then(|v| v.to_str().ok()) {
         Some(raw) => validate_clip_id(raw)?,
@@ -217,7 +227,7 @@ where
 
     let temp_file = tempfile::Builder::new()
         .prefix("upload-")
-        .suffix(".wav")
+        .suffix(&format!(".{}", audio_format.extension()))
         .tempfile_in(&state.clips_dir)
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     std::fs::write(temp_file.path(), &body).map_err(|e| ApiError::Internal(e.to_string()))?;
@@ -253,7 +263,9 @@ where
 
     let policy = store.retention_policy()?;
     let keep_audio = !policy.should_delete_immediately();
-    let final_path = state.clips_dir.join(format!("{clip_id}.wav"));
+    let final_path = state
+        .clips_dir
+        .join(format!("{clip_id}.{}", audio_format.extension()));
 
     // Place the audio file before committing SQLite so failed file placement leaves zero DB changes.
     if keep_audio {
@@ -341,9 +353,10 @@ async fn get_clip_audio<V, T, E>(
         }
     })?;
 
+    let content_type = AudioFormat::from_path(std::path::Path::new(&file_path)).content_type();
     Ok((
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "audio/wav")],
+        [(header::CONTENT_TYPE, content_type)],
         bytes,
     ))
 }
@@ -736,5 +749,40 @@ mod tests {
             app.oneshot(zero_limit_req).await.unwrap().status(),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[tokio::test]
+    async fn upload_and_fetch_compressed_m4a_preserves_bytes_and_content_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let clips_dir = dir.path().join("clips");
+        let app = router(test_state(clips_dir.clone()));
+
+        let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/tone_1s.m4a");
+        let m4a_bytes = std::fs::read(&fixture_path).unwrap();
+
+        let upload_req = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "clip-m4a-1")
+            .header(header::CONTENT_TYPE, "audio/mp4")
+            .body(Body::from(m4a_bytes.clone()))
+            .unwrap();
+        let res = app.clone().oneshot(upload_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        assert!(clips_dir.join("clip-m4a-1.m4a").exists());
+
+        let fetch_req = Request::builder()
+            .method("GET")
+            .uri("/api/clips/clip-m4a-1/audio")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(fetch_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "audio/mp4");
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), m4a_bytes.as_slice());
     }
 }
