@@ -76,16 +76,17 @@ class AsrSidecarTest(unittest.TestCase):
             self.assertEqual(len(body["segments"]), 1)
             self.assertEqual(engine.calls, [(len(wav), "ca", None)])
 
-            # Non-WAV body must return 400.
-            bad_req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/transcribe",
-                data=b"not-a-wav",
-                headers={"Content-Type": "audio/wav"},
-                method="POST",
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(bad_req)
-            self.assertEqual(ctx.exception.code, 400)
+            # Non-WAV and truncated WAV headers must both return 400.
+            for bad_payload in (b"not-a-wav", b"RIFF"):
+                bad_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/transcribe",
+                    data=bad_payload,
+                    headers={"Content-Type": "audio/wav"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_req)
+                self.assertEqual(ctx.exception.code, 400)
         finally:
             server.shutdown()
             server.server_close()

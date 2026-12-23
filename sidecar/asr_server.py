@@ -11,16 +11,25 @@ Or run directly with the stdlib HTTP server fallback (zero extra web deps):
 from __future__ import annotations
 
 import argparse
+import asyncio
 import io
 import json
 import os
 import tempfile
 import wave
+from contextlib import asynccontextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+
+try:
+    from fastapi import FastAPI, HTTPException, Query, Request
+except ImportError:  # stdlib fallback remains importable without FastAPI
+    FastAPI = None  # type: ignore[assignment]
+    HTTPException = None  # type: ignore[assignment]
+    Query = None  # type: ignore[assignment]
+    Request = None  # type: ignore[assignment]
 
 DEFAULT_ASR_MODEL = "Systran/faster-whisper-large-v3-turbo"
 MAX_AUDIO_BYTES = 64 * 1024 * 1024
@@ -104,7 +113,7 @@ def validate_wav_16khz_mono(wav_bytes: bytes) -> None:
                 raise ValueError(f"expected mono WAV, got {wf.getnchannels()} channels")
             if wf.getframerate() != 16000:
                 raise ValueError(f"expected 16000 Hz WAV, got {wf.getframerate()} Hz")
-    except wave.Error as exc:
+    except (wave.Error, EOFError) as exc:
         raise ValueError(f"invalid WAV payload: {exc}") from exc
 
 
@@ -177,9 +186,8 @@ def make_stdlib_handler(engine: Any):
 
 def create_app(engine: Any = None):
     """Creates the FastAPI ASGI app for `uvicorn asr_server:app --host 127.0.0.1 --port 8090`."""
-    from contextlib import asynccontextmanager
-
-    from fastapi import FastAPI, HTTPException, Query, Request
+    if FastAPI is None:
+        raise ImportError("fastapi is not installed")
 
     active_engine = engine or FasterWhisperEngine()
 
@@ -201,9 +209,18 @@ def create_app(engine: Any = None):
         language: str | None = Query(default=None),
         prompt: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        body = await request.body()
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_AUDIO_BYTES:
+                raise HTTPException(status_code=413, detail="audio payload exceeds maximum allowed size")
+            chunks.append(chunk)
+        body = b"".join(chunks)
         try:
-            return handle_transcribe(active_engine, body, language=language, prompt=prompt)
+            return await asyncio.to_thread(
+                handle_transcribe, active_engine, body, language=language, prompt=prompt
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
