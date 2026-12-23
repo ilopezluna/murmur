@@ -823,6 +823,164 @@ impl Transcriber for WhisperServerTranscriber {
     }
 }
 
+/// Timed text segment returned by the Python ASR sidecar (`POST /transcribe`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct AsrSegment {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+/// JSON response returned by the Python ASR sidecar (`POST /transcribe`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct AsrResponse {
+    pub text: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub language_probability: Option<f64>,
+    #[serde(default)]
+    pub segments: Vec<AsrSegment>,
+}
+
+/// HTTP client for the local Python `faster-whisper` ASR sidecar (`MURMUR_ASR_URL`).
+#[derive(Debug, Clone)]
+pub struct HttpAsrTranscriber {
+    client: reqwest::blocking::Client,
+    endpoint: String,
+    pub allowed_languages: Vec<String>,
+    pub initial_prompt: Option<String>,
+}
+
+impl HttpAsrTranscriber {
+    pub fn new(server_url: impl AsRef<str>) -> Result<Self, PipelineError> {
+        let base = server_url.as_ref().trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err(PipelineError::Transcription(
+                "ASR sidecar URL must not be empty".to_string(),
+            ));
+        }
+        let endpoint = if base.ends_with("/transcribe") {
+            base.to_string()
+        } else {
+            format!("{base}/transcribe")
+        };
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|e| PipelineError::Transcription(e.to_string()))?;
+
+        Ok(Self {
+            client,
+            endpoint,
+            allowed_languages: DEFAULT_ALLOWED_LANGUAGES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            initial_prompt: None,
+        })
+    }
+
+    pub fn with_allowed_languages(mut self, languages: Vec<String>) -> Self {
+        self.allowed_languages = languages;
+        self
+    }
+
+    pub fn with_initial_prompt(mut self, prompt: Option<String>) -> Self {
+        self.initial_prompt = prompt.filter(|p| !p.trim().is_empty());
+        self
+    }
+
+    pub fn post_transcribe(
+        &self,
+        wav_bytes: &[u8],
+        language: Option<&str>,
+    ) -> Result<AsrResponse, PipelineError> {
+        let mut req = self
+            .client
+            .post(&self.endpoint)
+            .header(reqwest::header::CONTENT_TYPE, "audio/wav")
+            .body(wav_bytes.to_vec());
+
+        let mut query: Vec<(&str, &str)> = Vec::new();
+        if let Some(lang) = language.filter(|l| !l.is_empty() && *l != "auto") {
+            query.push(("language", lang));
+        }
+        if let Some(prompt) = self.initial_prompt.as_deref() {
+            query.push(("prompt", prompt));
+        }
+        if !query.is_empty() {
+            req = req.query(&query);
+        }
+
+        let response = req
+            .send()
+            .map_err(|e| PipelineError::Transcription(format!("ASR sidecar request failed: {e}")))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().unwrap_or_default();
+            return Err(PipelineError::Transcription(format!(
+                "ASR sidecar returned {status}: {}",
+                body.trim()
+            )));
+        }
+
+        response
+            .json::<AsrResponse>()
+            .map_err(|e| PipelineError::Transcription(format!("invalid ASR sidecar JSON: {e}")))
+    }
+}
+
+impl Transcriber for HttpAsrTranscriber {
+    fn transcribe(&self, pcm_16khz: &[f32]) -> Result<String, PipelineError> {
+        let started = Instant::now();
+        let wav_bytes = encode_wav_16khz_mono(pcm_16khz)?;
+
+        if let [only_lang] = self.allowed_languages.as_slice() {
+            let resp = self.post_transcribe(&wav_bytes, Some(only_lang))?;
+            let text = resp.text.trim().to_string();
+            eprintln!(
+                "[asr-sidecar] lang={only_lang} (forced) elapsed_ms={} chars={}",
+                started.elapsed().as_millis(),
+                text.len()
+            );
+            return Ok(text);
+        }
+
+        let resp = self.post_transcribe(&wav_bytes, None)?;
+        let detected = resp
+            .language
+            .as_deref()
+            .map(normalize_whisper_language)
+            .filter(|s| !s.is_empty());
+
+        if let Some(primary) = self.allowed_languages.first()
+            && let Some(det) = detected.as_deref()
+            && !self.allowed_languages.iter().any(|l| l == det)
+        {
+            let fallback = self.post_transcribe(&wav_bytes, Some(primary))?;
+            let text = fallback.text.trim().to_string();
+            eprintln!(
+                "[asr-sidecar] lang=auto detected={det} drifted->retry={primary} elapsed_ms={} chars={}",
+                started.elapsed().as_millis(),
+                text.len()
+            );
+            return Ok(text);
+        }
+
+        let text = resp.text.trim().to_string();
+        eprintln!(
+            "[asr-sidecar] lang=auto detected={} elapsed_ms={} chars={}",
+            detected.as_deref().unwrap_or("unknown"),
+            started.elapsed().as_millis(),
+            text.len()
+        );
+        Ok(text)
+    }
+}
+
 /// Orchestrates VAD, transcription, speaker embedding extraction, and retention cleanup.
 pub struct PipelineProcessor<V, T, E> {
     vad: V,
@@ -1458,5 +1616,91 @@ mod tests {
         std::fs::write(&bad, b"not-an-audio-file").unwrap();
         let err = decode_audio_16khz_mono(&bad).unwrap_err();
         assert!(matches!(err, PipelineError::UnsupportedFormat(_)));
+    }
+
+    #[test]
+    fn http_asr_transcriber_sends_wav_and_parses_response() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_requests = Arc::new(Mutex::new(Vec::<(String, String, bool)>::new()));
+        let seen_clone = seen_requests.clone();
+
+        let server = std::thread::spawn(move || {
+            let responses = [
+                r#"{"text":"Bon dia","language":"ca","language_probability":0.94,"segments":[{"start":0.0,"end":0.1,"text":"Bon dia"}]}"#,
+            ];
+            for body_json in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                let mut header_end_pos = 0usize;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end_pos = pos + 4;
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(header_end_pos + content_len);
+                    }
+                    if let Some(total) = expected_total
+                        && raw.len() >= total
+                    {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw[..header_end_pos]);
+                let first_line = head.lines().next().unwrap_or("").to_string();
+                let content_type = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-type")
+                            .then(|| v.trim().to_ascii_lowercase())
+                    })
+                    .unwrap_or_default();
+                let body = &raw[header_end_pos..];
+                let is_wav = body.len() >= 12 && &body[0..4] == b"RIFF" && &body[8..12] == b"WAVE";
+                seen_clone
+                    .lock()
+                    .unwrap()
+                    .push((first_line, content_type, is_wav));
+
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_json.len(),
+                    body_json
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+
+        let transcriber = HttpAsrTranscriber::new(format!("http://{addr}")).unwrap();
+        let text = transcriber.transcribe(&vec![0.1_f32; 1600]).unwrap();
+        assert_eq!(text, "Bon dia");
+
+        server.join().unwrap();
+        let reqs = seen_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].0.starts_with("POST /transcribe"));
+        assert_eq!(reqs[0].1, "audio/wav");
+        assert!(reqs[0].2, "expected RIFF/WAVE payload");
     }
 }
