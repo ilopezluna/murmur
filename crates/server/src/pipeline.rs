@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use hound::{SampleFormat, WavReader};
@@ -31,6 +31,41 @@ pub enum PipelineError {
     Embedding(String),
     #[error("database error: {0}")]
     Db(#[from] DbError),
+}
+
+/// Diagnostic amplitude and duration metrics for a 16 kHz mono PCM clip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioStats {
+    pub duration_secs: f32,
+    pub rms: f32,
+    pub peak: f32,
+}
+
+/// Computes duration, RMS energy, and peak absolute amplitude for normalized `[-1.0, 1.0]` PCM.
+pub fn compute_audio_stats(pcm_16khz: &[f32]) -> AudioStats {
+    if pcm_16khz.is_empty() {
+        return AudioStats {
+            duration_secs: 0.0,
+            rms: 0.0,
+            peak: 0.0,
+        };
+    }
+    let mut sum_sq = 0.0_f64;
+    let mut peak = 0.0_f32;
+    for &s in pcm_16khz {
+        let abs = s.abs();
+        if abs > peak {
+            peak = abs;
+        }
+        let d = s as f64;
+        sum_sq += d * d;
+    }
+    let rms = (sum_sq / pcm_16khz.len() as f64).sqrt() as f32;
+    AudioStats {
+        duration_secs: pcm_16khz.len() as f32 / TARGET_SAMPLE_RATE as f32,
+        rms,
+        peak,
+    }
 }
 
 /// Sample range `[start, end)` in 16 kHz mono PCM samples.
@@ -283,24 +318,43 @@ impl Transcriber for WhisperCliTranscriber {
             writer.finalize()?;
         }
 
+        let started = Instant::now();
+
         // Single configured language: force it directly with zero detection overhead.
         if let [only_lang] = self.allowed_languages.as_slice() {
             let (stdout, _) = self.run_whisper(&temp_path, only_lang)?;
+            eprintln!(
+                "[whisper-cli] lang={only_lang} (forced) elapsed_ms={} chars={}",
+                started.elapsed().as_millis(),
+                stdout.len()
+            );
             return Ok(stdout);
         }
 
         let (stdout, stderr) = self.run_whisper(&temp_path, "auto")?;
+        let detected = parse_detected_language(&stderr);
 
         // If auto-detection drifted outside the allowed subset (e.g. French/Portuguese/Welsh
         // instead of Catalan/Spanish/English), re-transcribe with the primary allowed language.
         if let Some(primary) = self.allowed_languages.first()
-            && let Some(detected) = parse_detected_language(&stderr)
-            && !self.allowed_languages.iter().any(|l| l == &detected)
+            && let Some(det) = detected.as_deref()
+            && !self.allowed_languages.iter().any(|l| l == det)
         {
             let (fallback_stdout, _) = self.run_whisper(&temp_path, primary)?;
+            eprintln!(
+                "[whisper-cli] lang=auto detected={det} drifted->retry={primary} elapsed_ms={} chars={}",
+                started.elapsed().as_millis(),
+                fallback_stdout.len()
+            );
             return Ok(fallback_stdout);
         }
 
+        eprintln!(
+            "[whisper-cli] lang=auto detected={} elapsed_ms={} chars={}",
+            detected.as_deref().unwrap_or("unknown"),
+            started.elapsed().as_millis(),
+            stdout.len()
+        );
         Ok(stdout)
     }
 }
@@ -535,26 +589,49 @@ impl WhisperServerTranscriber {
 
 impl Transcriber for WhisperServerTranscriber {
     fn transcribe(&self, pcm_16khz: &[f32]) -> Result<String, PipelineError> {
+        let started = Instant::now();
         let wav_bytes = encode_wav_16khz_mono(pcm_16khz)?;
 
         if let [only_lang] = self.allowed_languages.as_slice() {
             let resp = self.post_inference(&wav_bytes, only_lang)?;
-            return Ok(resp.text.trim().to_string());
+            let text = resp.text.trim().to_string();
+            eprintln!(
+                "[whisper-server] lang={only_lang} (forced) elapsed_ms={} chars={}",
+                started.elapsed().as_millis(),
+                text.len()
+            );
+            return Ok(text);
         }
 
         let resp = self.post_inference(&wav_bytes, "auto")?;
+        let detected = resp
+            .language
+            .as_deref()
+            .map(normalize_whisper_language)
+            .filter(|s| !s.is_empty());
 
         if let Some(primary) = self.allowed_languages.first()
-            && let Some(raw_lang) = resp.language.as_deref()
+            && let Some(det) = detected.as_deref()
+            && !self.allowed_languages.iter().any(|l| l == det)
         {
-            let detected = normalize_whisper_language(raw_lang);
-            if !detected.is_empty() && !self.allowed_languages.iter().any(|l| l == &detected) {
-                let fallback = self.post_inference(&wav_bytes, primary)?;
-                return Ok(fallback.text.trim().to_string());
-            }
+            let fallback = self.post_inference(&wav_bytes, primary)?;
+            let text = fallback.text.trim().to_string();
+            eprintln!(
+                "[whisper-server] lang=auto detected={det} drifted->retry={primary} elapsed_ms={} chars={}",
+                started.elapsed().as_millis(),
+                text.len()
+            );
+            return Ok(text);
         }
 
-        Ok(resp.text.trim().to_string())
+        let text = resp.text.trim().to_string();
+        eprintln!(
+            "[whisper-server] lang=auto detected={} elapsed_ms={} chars={}",
+            detected.as_deref().unwrap_or("unknown"),
+            started.elapsed().as_millis(),
+            text.len()
+        );
+        Ok(text)
     }
 }
 
@@ -581,9 +658,12 @@ where
 
     /// Decodes a WAV clip, runs VAD, and extracts `(text, embedding)` pairs without holding DB locks.
     pub fn extract_segments(&self, wav_path: &Path) -> Result<Vec<(String, Embedding)>, PipelineError> {
+        let started = Instant::now();
         let pcm = decode_wav_16khz_mono(wav_path)?;
+        let stats = compute_audio_stats(&pcm);
         let windows = self.vad.detect_speech(&pcm)?;
-        let mut items = Vec::with_capacity(windows.len());
+        let window_count = windows.len();
+        let mut items = Vec::with_capacity(window_count);
 
         for window in windows {
             let slice = &pcm[window.start..window.end];
@@ -595,6 +675,21 @@ where
             let embedding = self.embedder.extract_embedding(slice)?;
             items.push((trimmed.to_string(), embedding));
         }
+
+        let preview = items
+            .first()
+            .map(|(t, _)| t.as_str())
+            .unwrap_or("<empty/skipped>");
+        eprintln!(
+            "[pipeline] duration={:.2}s rms={:.4} peak={:.4} windows={} segments={} elapsed_ms={} text={:?}",
+            stats.duration_secs,
+            stats.rms,
+            stats.peak,
+            window_count,
+            items.len(),
+            started.elapsed().as_millis(),
+            preview
+        );
 
         Ok(items)
     }
@@ -682,6 +777,20 @@ mod tests {
             writer.write_sample((s * i16::MAX as f32) as i16).unwrap();
         }
         writer.finalize().unwrap();
+    }
+
+    #[test]
+    fn compute_audio_stats_reports_duration_rms_and_peak() {
+        let empty = compute_audio_stats(&[]);
+        assert_eq!(empty.duration_secs, 0.0);
+        assert_eq!(empty.rms, 0.0);
+        assert_eq!(empty.peak, 0.0);
+
+        let samples = vec![0.5_f32, -0.5, 0.5, -0.5];
+        let stats = compute_audio_stats(&samples);
+        assert!((stats.duration_secs - (4.0 / TARGET_SAMPLE_RATE as f32)).abs() < 1e-6);
+        assert!((stats.rms - 0.5).abs() < 1e-6);
+        assert!((stats.peak - 0.5).abs() < 1e-6);
     }
 
     #[test]

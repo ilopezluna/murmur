@@ -116,6 +116,7 @@ where
             "/api/clips",
             post(upload_clip::<V, T, E>).layer(DefaultBodyLimit::max(MAX_CLIP_UPLOAD_BYTES)),
         )
+        .route("/api/clips/{clip_id}/audio", get(get_clip_audio::<V, T, E>))
         .route("/api/timeline", get(get_timeline::<V, T, E>))
         .route("/api/speakers/{cluster_id}/label", post(label_speaker::<V, T, E>))
         .route(
@@ -235,6 +236,10 @@ where
     drop(_permit);
 
     if items.is_empty() {
+        eprintln!(
+            "[api] POST /api/clips clip_id={clip_id} bytes={} segments=0 (discarded)",
+            body.len()
+        );
         return Ok((StatusCode::CREATED, Json(Vec::new())));
     }
 
@@ -285,7 +290,7 @@ where
         }
     };
 
-    let entries = segments
+    let entries: Vec<TimelineEntry> = segments
         .into_iter()
         .map(|seg| {
             let (label, _) = registry
@@ -298,11 +303,49 @@ where
                 suggested_name: seg.suggested_name,
                 text: seg.text,
                 recorded_at: recorded_at.to_rfc3339(),
+                clip_id: keep_audio.then(|| clip_id.clone()),
             }
         })
         .collect();
 
+    eprintln!(
+        "[api] POST /api/clips clip_id={clip_id} bytes={} segments={} kept_audio={keep_audio}",
+        body.len(),
+        entries.len()
+    );
+
     Ok((StatusCode::CREATED, Json(entries)))
+}
+
+async fn get_clip_audio<V, T, E>(
+    State(state): State<Arc<AppState<V, T, E>>>,
+    Path(raw_clip_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let clip_id = validate_clip_id(&raw_clip_id)?;
+    let path = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store lock poisoned".to_string()))?;
+        store.get_clip_path(&clip_id)?
+    };
+    let Some(file_path) = path else {
+        return Err(ApiError::NotFound(format!("clip `{clip_id}` not found")));
+    };
+
+    let bytes = tokio::fs::read(&file_path).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ApiError::NotFound(format!("audio file for clip `{clip_id}` not found"))
+        } else {
+            ApiError::Internal(format!("failed to read clip audio: {e}"))
+        }
+    })?;
+
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "audio/wav")],
+        bytes,
+    ))
 }
 
 async fn get_timeline<V, T, E>(
@@ -567,6 +610,49 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].speaker_label, "Daniela");
         assert_eq!(entries[0].text, "Hola des d'Android");
+        assert_eq!(entries[0].clip_id.as_deref(), Some("clip-abc"));
+    }
+
+    #[tokio::test]
+    async fn clip_audio_endpoint_serves_retained_wav_and_404s_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(test_state(dir.path().join("clips")));
+        let wav = make_wav_bytes();
+
+        let upload_req = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "clip-audio-1")
+            .body(Body::from(wav.clone()))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(upload_req).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+
+        let fetch_req = Request::builder()
+            .method("GET")
+            .uri("/api/clips/clip-audio-1/audio")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(fetch_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "audio/wav");
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), wav.as_slice());
+
+        let missing_req = Request::builder()
+            .method("GET")
+            .uri("/api/clips/does-not-exist/audio")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(missing_req).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]
