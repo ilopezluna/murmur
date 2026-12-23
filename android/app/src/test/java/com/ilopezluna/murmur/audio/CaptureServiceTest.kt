@@ -33,4 +33,15 @@ class CaptureServiceTest {
         )
         assertEquals(true, File(dir, "keep.tmp").exists())
     }
+
+    @Test
+    fun computeBackoffMsScalesExponentiallyAndCapsAtSixtySeconds() {
+        assertEquals(0L, CaptureService.computeBackoffMs(0))
+        assertEquals(5_000L, CaptureService.computeBackoffMs(1))
+        assertEquals(10_000L, CaptureService.computeBackoffMs(2))
+        assertEquals(20_000L, CaptureService.computeBackoffMs(3))
+        assertEquals(40_000L, CaptureService.computeBackoffMs(4))
+        assertEquals(60_000L, CaptureService.computeBackoffMs(5))
+        assertEquals(60_000L, CaptureService.computeBackoffMs(20))
+    }
 }
