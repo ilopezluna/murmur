@@ -54,7 +54,7 @@ def word_error_rate(reference: str, hypothesis: str) -> float:
     return prev[-1] / len(ref)
 
 
-def load_golden_clips(golden_path: Path, limit: int) -> list[dict[str, object]]:
+def load_golden_clips(golden_path: Path, limit: int | None) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
     with golden_path.open("r", encoding="utf-8") as fh:
         for line in fh:
@@ -62,7 +62,7 @@ def load_golden_clips(golden_path: Path, limit: int) -> list[dict[str, object]]:
             if not line:
                 continue
             records.append(json.loads(line))
-    return records[:limit]
+    return records[:limit] if limit is not None else records
 
 
 def wav_stats(path: Path) -> dict[str, object]:
@@ -225,7 +225,12 @@ def main() -> int:
     )
     parser.add_argument("--beam-size", type=int, default=5, help="Beam size for whisper-cli")
     parser.add_argument("--prompt", default=None, help="Optional initial prompt for whisper-cli")
-    parser.add_argument("--limit", type=int, default=20, help="Number of recent clips to inspect")
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Max clips to evaluate (default: 20 for --db, all records for --golden)",
+    )
     parser.add_argument(
         "--only-stats",
         action="store_true",
@@ -243,7 +248,7 @@ def main() -> int:
         if not args.db.exists():
             print(f"error: database not found at {args.db}", file=sys.stderr)
             return 1
-        clips = load_recent_clips(args.db, args.limit)
+        clips = load_recent_clips(args.db, args.limit if args.limit is not None else 20)
 
     if not args.only_stats and not args.model.exists():
         print(
@@ -259,7 +264,8 @@ def main() -> int:
 
     wer_totals: dict[str, list[float]] = {lang: [] for lang in langs}
     noise_false_positives: dict[str, int] = {lang: 0 for lang in langs}
-    noise_total = 0
+    noise_evaluated: dict[str, int] = {lang: 0 for lang in langs}
+    noise_errors: dict[str, int] = {lang: 0 for lang in langs}
 
     out_file = args.out.open("w", encoding="utf-8") if args.out else None
     try:
@@ -287,8 +293,6 @@ def main() -> int:
             verdict = clip.get("verdict")
             if verdict:
                 print(f"  golden: [{verdict}] {expected_text or '<silence/noise>'}")
-            if verdict == "noise":
-                noise_total += 1
 
             runs: dict[str, object] = {}
             if not args.only_stats:
@@ -303,6 +307,8 @@ def main() -> int:
                     )
                     if "error" in res:
                         runs[lang] = res
+                        if verdict == "noise":
+                            noise_errors[lang] += 1
                         print(f"  {lang:>6}: ERROR ({res['error']})")
                     else:
                         wer_str = ""
@@ -312,6 +318,7 @@ def main() -> int:
                             wer_totals[lang].append(wer)
                             wer_str = f" [WER={wer * 100:.1f}%]"
                         elif verdict == "noise":
+                            noise_evaluated[lang] += 1
                             if normalize_words(str(res["text"])):
                                 noise_false_positives[lang] += 1
                                 wer_str = " [HALLUCINATION]"
@@ -335,12 +342,14 @@ def main() -> int:
         for lang in langs:
             scores = wer_totals[lang]
             avg_wer = (sum(scores) / len(scores) * 100.0) if scores else 0.0
-            noise_msg = (
-                f", noise hallucinations={noise_false_positives[lang]}/{noise_total}"
-                if noise_total
-                else ""
-            )
-            print(f"  {lang:>6}: avg WER={avg_wer:.1f}% (n={len(scores)}){noise_msg}")
+            parts = [f"avg WER={avg_wer:.1f}% (n={len(scores)})"]
+            if noise_evaluated[lang] or noise_errors[lang]:
+                parts.append(
+                    f"noise hallucinations={noise_false_positives[lang]}/{noise_evaluated[lang]}"
+                )
+                if noise_errors[lang]:
+                    parts.append(f"noise errors={noise_errors[lang]}")
+            print(f"  {lang:>6}: {', '.join(parts)}")
 
     if args.out:
         print(f"\nWrote JSONL report to {args.out}")

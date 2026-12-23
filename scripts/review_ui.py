@@ -83,11 +83,10 @@ class GoldenStore:
             return dict(record)
 
 
-def query_clips(db_path: Path, limit: int) -> list[dict[str, object]]:
+def query_clips(db_path: Path, limit: int | None = None) -> list[dict[str, object]]:
     conn = sqlite3.connect(str(db_path))
     try:
-        rows = conn.execute(
-            """
+        sql = """
             SELECT ac.id, ac.file_path, ac.recorded_at,
                    GROUP_CONCAT(seg.text, ' | ') AS stored_text
             FROM audio_clips ac
@@ -95,10 +94,11 @@ def query_clips(db_path: Path, limit: int) -> list[dict[str, object]]:
             WHERE ac.pending_deletion = 0
             GROUP BY ac.id, ac.file_path, ac.recorded_at
             ORDER BY ac.recorded_at DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
+        """
+        if limit is not None:
+            rows = conn.execute(sql + " LIMIT ?", (limit,)).fetchall()
+        else:
+            rows = conn.execute(sql).fetchall()
     finally:
         conn.close()
 
@@ -323,29 +323,23 @@ HTML_PAGE = """<!doctype html>
   <main id="list"></main>
 
   <script>
-    let allClips = [];
+    let visibleClips = [];
+    let summaryStats = { total: 0, good: 0, bad: 0, noise: 0, pending: 0 };
     let activeFilter = "pending";
+    const drafts = new Map();
 
     async function loadClips() {
-      const res = await fetch("/api/clips?limit=200");
-      allClips = await res.json();
+      const res = await fetch(`/api/clips?filter=${encodeURIComponent(activeFilter)}&limit=200`);
+      const data = await res.json();
+      visibleClips = data.clips || [];
+      summaryStats = data.stats || summaryStats;
       render();
     }
 
     function updateStats() {
-      const total = allClips.length;
-      const good = allClips.filter(c => c.review?.verdict === "good").length;
-      const bad = allClips.filter(c => c.review?.verdict === "bad").length;
-      const noise = allClips.filter(c => c.review?.verdict === "noise").length;
-      const reviewed = good + bad + noise;
+      const reviewed = summaryStats.good + summaryStats.bad + summaryStats.noise;
       document.getElementById("stats").textContent =
-        `Revisats: ${reviewed}/${total}  (✓ ${good} bones · ✗ ${bad} dolentes · 🔇 ${noise} soroll)`;
-    }
-
-    function filteredClips() {
-      if (activeFilter === "all") return allClips;
-      if (activeFilter === "pending") return allClips.filter(c => !c.review);
-      return allClips.filter(c => c.review?.verdict === activeFilter);
+        `Revisats: ${reviewed}/${summaryStats.total}  (✓ ${summaryStats.good} bones · ✗ ${summaryStats.bad} dolentes · 🔇 ${summaryStats.noise} soroll · ${summaryStats.pending} pendents)`;
     }
 
     async function saveReview(clip, verdict, expectedText, expectedLang, statusEl) {
@@ -365,17 +359,16 @@ HTML_PAGE = """<!doctype html>
         return;
       }
       clip.review = await res.json();
+      drafts.delete(clip.clip_id);
       statusEl.textContent = "Desat ✓";
-      updateStats();
-      setTimeout(() => render(), 250);
+      setTimeout(() => loadClips(), 250);
     }
 
     function render() {
       updateStats();
       const list = document.getElementById("list");
       list.replaceChildren();
-      const clips = filteredClips();
-      if (clips.length === 0) {
+      if (visibleClips.length === 0) {
         const empty = document.createElement("div");
         empty.className = "empty";
         empty.textContent = "Cap clip en aquest filtre.";
@@ -383,7 +376,7 @@ HTML_PAGE = """<!doctype html>
         return;
       }
 
-      for (const clip of clips) {
+      for (const clip of visibleClips) {
         const card = document.createElement("section");
         card.className = "card" + (clip.review ? ` verdict-${clip.review.verdict}` : "");
 
@@ -426,9 +419,10 @@ HTML_PAGE = """<!doctype html>
         storedWrap.appendChild(storedBox);
         card.appendChild(storedWrap);
 
+        const draft = drafts.get(clip.clip_id);
         const textarea = document.createElement("textarea");
         textarea.placeholder = "Escriu aquí la transcripció correcta (si falla)...";
-        textarea.value = clip.review ? (clip.review.expected_text ?? "") : clip.stored_text;
+        textarea.value = draft?.text ?? (clip.review ? (clip.review.expected_text ?? "") : clip.stored_text);
         card.appendChild(textarea);
 
         const controls = document.createElement("div");
@@ -450,8 +444,12 @@ HTML_PAGE = """<!doctype html>
           opt.textContent = label;
           langSelect.appendChild(opt);
         }
-        langSelect.value = clip.review?.expected_lang || "ca";
+        langSelect.value = draft?.lang ?? (clip.review?.expected_lang || "ca");
         left.appendChild(langSelect);
+
+        const saveDraft = () => drafts.set(clip.clip_id, { text: textarea.value, lang: langSelect.value });
+        textarea.addEventListener("input", saveDraft);
+        langSelect.addEventListener("change", saveDraft);
 
         const statusEl = document.createElement("span");
         statusEl.className = "saved-msg";
@@ -496,7 +494,7 @@ HTML_PAGE = """<!doctype html>
       for (const b of document.querySelectorAll("#filters button")) {
         b.classList.toggle("active", b === btn);
       }
-      render();
+      loadClips();
     });
 
     loadClips();
@@ -506,10 +504,53 @@ HTML_PAGE = """<!doctype html>
 """
 
 
-def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path):
+def parse_byte_range(range_header: str, total: int) -> tuple[int, int] | None:
+    """Parses a single HTTP `bytes=` range spec per RFC 9110 (including suffix ranges)."""
+    if total <= 0 or not range_header.startswith("bytes="):
+        return None
+    spec = range_header[len("bytes=") :].split(",")[0].strip()
+    start_s, sep, end_s = spec.partition("-")
+    if not sep:
+        return None
+    try:
+        if not start_s:
+            # Suffix range: `bytes=-N` -> last N bytes.
+            suffix = int(end_s)
+            if suffix <= 0:
+                return None
+            return (max(0, total - suffix), total - 1)
+        start = int(start_s)
+        end = int(end_s) if end_s else total - 1
+    except ValueError:
+        return None
+    if start < 0 or start >= total or end < start:
+        return None
+    return (start, min(end, total - 1))
+
+
+def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path, port: int):
+    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+
     class ReviewHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
             return
+
+        def _check_local_request(self, check_origin: bool = False) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host not in allowed_hosts:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden host"})
+                return False
+            if check_origin:
+                origin = (self.headers.get("Origin") or "").strip().lower()
+                if origin and origin not in allowed_origins:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden origin"})
+                    return False
+                sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if sec_fetch and sec_fetch not in {"same-origin", "none"}:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-site request blocked"})
+                    return False
+            return True
 
         def _send_json(self, status: int, payload: object) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -520,6 +561,8 @@ def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path):
             self.wfile.write(body)
 
         def do_GET(self) -> None:
+            if not self._check_local_request():
+                return
             parsed = urlparse(self.path)
             if parsed.path == "/":
                 body = HTML_PAGE.encode("utf-8")
@@ -536,8 +579,11 @@ def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path):
                     limit = max(1, min(500, int(qs.get("limit", ["200"])[0])))
                 except ValueError:
                     limit = 200
+                filter_mode = qs.get("filter", ["all"])[0].strip().lower()
                 reviews = golden.snapshot()
-                clips = query_clips(db_path, limit)
+                clips = query_clips(db_path, limit=None)
+
+                stats = {"total": 0, "good": 0, "bad": 0, "noise": 0, "pending": 0}
                 enriched = []
                 for clip in clips:
                     wav_path = Path(str(clip["file_path"]))
@@ -545,10 +591,24 @@ def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path):
                         wav_path = base_dir / wav_path
                     if not wav_path.exists():
                         continue
-                    clip["audio"] = wav_stats(wav_path)
-                    clip["review"] = reviews.get(str(clip["clip_id"]))
-                    enriched.append(clip)
-                self._send_json(HTTPStatus.OK, enriched)
+                    review = reviews.get(str(clip["clip_id"]))
+                    verdict = review.get("verdict") if review else None
+                    stats["total"] += 1
+                    if verdict in stats:
+                        stats[verdict] += 1
+                    else:
+                        stats["pending"] += 1
+
+                    matches = (
+                        filter_mode == "all"
+                        or (filter_mode == "pending" and review is None)
+                        or (verdict == filter_mode)
+                    )
+                    if matches and len(enriched) < limit:
+                        clip["audio"] = wav_stats(wav_path)
+                        clip["review"] = review
+                        enriched.append(clip)
+                self._send_json(HTTPStatus.OK, {"clips": enriched, "stats": stats})
                 return
 
             if parsed.path.startswith("/audio/"):
@@ -568,17 +628,11 @@ def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path):
                 total = len(data)
                 range_header = self.headers.get("Range")
                 if range_header and range_header.startswith("bytes="):
-                    spec = range_header[len("bytes=") :].split(",")[0].strip()
-                    start_s, _, end_s = spec.partition("-")
-                    try:
-                        start = int(start_s) if start_s else 0
-                        end = int(end_s) if end_s else total - 1
-                    except ValueError:
+                    parsed_range = parse_byte_range(range_header, total)
+                    if parsed_range is None:
                         self.send_error(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                         return
-                    if start < 0 or end >= total or start > end:
-                        self.send_error(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                        return
+                    start, end = parsed_range
                     chunk = data[start : end + 1]
                     self.send_response(HTTPStatus.PARTIAL_CONTENT)
                     self.send_header("Content-Type", "audio/wav")
@@ -600,6 +654,8 @@ def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
         def do_POST(self) -> None:
+            if not self._check_local_request(check_origin=True):
+                return
             parsed = urlparse(self.path)
             if parsed.path != "/api/review":
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -666,7 +722,7 @@ def main() -> int:
         return 1
 
     golden = GoldenStore(args.golden)
-    handler = make_handler(args.db.resolve(), golden, Path.cwd())
+    handler = make_handler(args.db.resolve(), golden, Path.cwd(), args.port)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
     print(f"murmur review UI listening on http://127.0.0.1:{args.port}")
     print(f"  db:     {args.db.resolve()}")
