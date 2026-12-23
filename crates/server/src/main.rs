@@ -15,7 +15,6 @@ use std::time::Duration;
 use chrono::Utc;
 use murmur_core::conversation::DEFAULT_CONVERSATION_GAP_SECS;
 use murmur_core::language::{DEFAULT_LANG_MIN_PROB, DEFAULT_LANG_MIN_SECS};
-use murmur_core::speaker::{DEFAULT_MATCH_THRESHOLD, DEFAULT_SUGGESTION_THRESHOLD, Embedding};
 use tokio::sync::Semaphore;
 
 use crate::api::AppState;
@@ -25,9 +24,9 @@ use crate::embedder::{
 };
 use crate::engine::InProcessEngine;
 use crate::pipeline::{
-    Diarizer, HttpAsrTranscriber, HttpDiarizer, NoopDiarizer, PipelineError, SpeakerEmbedder,
-    Transcriber, TranscriptionResult, WhisperCliTranscriber, WhisperServerTranscriber,
-    WholeClipVad, parse_allowed_languages,
+    Diarizer, HttpAsrTranscriber, HttpDiarizer, NoopDiarizer, PipelineError, Transcriber,
+    TranscriptionResult, WhisperCliTranscriber, WhisperServerTranscriber, WholeClipVad,
+    parse_allowed_languages,
 };
 use crate::storage::{AudioStore, LocalDiskStore, S3Store};
 
@@ -92,30 +91,28 @@ impl Transcriber for ServerTranscriber {
     }
 }
 
-/// Placeholder deterministic embedder until an ONNX Wespeaker model is configured.
-struct FallbackEmbedder;
+const SPEAKER_MODEL_DOWNLOAD_URL: &str =
+    "https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus/resolve/main/voxceleb_CAM%2B%2B.onnx";
 
-impl SpeakerEmbedder for FallbackEmbedder {
-    fn extract_embedding(&self, pcm_16khz: &[f32]) -> Result<Embedding, PipelineError> {
-        let rms = (pcm_16khz.iter().map(|s| s * s).sum::<f32>() / pcm_16khz.len().max(1) as f32)
-            .sqrt();
-        Ok(vec![rms, 1.0 - rms.min(1.0), 0.1])
+fn resolve_speaker_model_path(raw: Option<&str>) -> Result<PathBuf, String> {
+    let path = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            format!(
+                "MURMUR_SPEAKER_MODEL is required. Download wespeaker_en_voxceleb_CAM++.onnx from {SPEAKER_MODEL_DOWNLOAD_URL} and set MURMUR_SPEAKER_MODEL to its path."
+            )
+        })?;
+
+    if !path.is_file() {
+        return Err(format!(
+            "MURMUR_SPEAKER_MODEL path does not exist (or is not a file): {}",
+            path.display()
+        ));
     }
-}
 
-/// Selects between a real ONNX WeSpeaker model and the placeholder fallback embedder.
-enum ServerEmbedder {
-    Onnx(OnnxSpeakerEmbedder),
-    Fallback(FallbackEmbedder),
-}
-
-impl SpeakerEmbedder for ServerEmbedder {
-    fn extract_embedding(&self, pcm_16khz: &[f32]) -> Result<Embedding, PipelineError> {
-        match self {
-            ServerEmbedder::Onnx(onnx) => onnx.extract_embedding(pcm_16khz),
-            ServerEmbedder::Fallback(fb) => fb.extract_embedding(pcm_16khz),
-        }
-    }
+    Ok(path)
 }
 
 fn env_f32(name: &str) -> Option<f32> {
@@ -187,38 +184,26 @@ fn main() {
         ),
     };
 
-    let speaker_model_path = std::env::var("MURMUR_SPEAKER_MODEL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    let speaker_model_path =
+        match resolve_speaker_model_path(std::env::var("MURMUR_SPEAKER_MODEL").ok().as_deref()) {
+            Ok(path) => path,
+            Err(msg) => {
+                eprintln!("[startup] error: {msg}");
+                std::process::exit(1);
+            }
+        };
 
-    let (embedder, default_match, default_suggest) = match speaker_model_path {
-        Some(path) => {
-            eprintln!("[startup] loading ONNX speaker model from {}", path.display());
-            let onnx = OnnxSpeakerEmbedder::from_file(&path)
-                .expect("failed to load MURMUR_SPEAKER_MODEL");
-            (
-                ServerEmbedder::Onnx(onnx),
-                ONNX_DEFAULT_MATCH_THRESHOLD,
-                ONNX_DEFAULT_SUGGESTION_THRESHOLD,
-            )
-        }
-        None => {
-            eprintln!(
-                "[startup] warning: MURMUR_SPEAKER_MODEL not set; using placeholder FallbackEmbedder (all speakers will collapse into one cluster)"
-            );
-            (
-                ServerEmbedder::Fallback(FallbackEmbedder),
-                DEFAULT_MATCH_THRESHOLD,
-                DEFAULT_SUGGESTION_THRESHOLD,
-            )
-        }
-    };
+    eprintln!(
+        "[startup] loading ONNX speaker model from {}",
+        speaker_model_path.display()
+    );
+    let embedder =
+        OnnxSpeakerEmbedder::from_file(&speaker_model_path).expect("failed to load MURMUR_SPEAKER_MODEL");
 
-    let match_threshold = env_f32("MURMUR_SPEAKER_MATCH_THRESHOLD").unwrap_or(default_match);
+    let match_threshold =
+        env_f32("MURMUR_SPEAKER_MATCH_THRESHOLD").unwrap_or(ONNX_DEFAULT_MATCH_THRESHOLD);
     let suggestion_threshold =
-        env_f32("MURMUR_SPEAKER_SUGGESTION_THRESHOLD").unwrap_or(default_suggest);
+        env_f32("MURMUR_SPEAKER_SUGGESTION_THRESHOLD").unwrap_or(ONNX_DEFAULT_SUGGESTION_THRESHOLD);
     assert!(
         (0.0..=1.0).contains(&match_threshold)
             && (0.0..=1.0).contains(&suggestion_threshold)
@@ -364,4 +349,42 @@ fn main() {
             .await
             .expect("server exited with error");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_speaker_model_path_errors_when_missing_or_blank() {
+        for raw in [None, Some(""), Some("   ")] {
+            let err = resolve_speaker_model_path(raw).unwrap_err();
+            assert!(
+                err.contains("MURMUR_SPEAKER_MODEL") && err.contains("required"),
+                "expected required env var message, got: {err}"
+            );
+            assert!(
+                err.contains("huggingface.co/Wespeaker/wespeaker-voxceleb-campplus"),
+                "expected download URL in message, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_speaker_model_path_errors_when_file_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.onnx");
+        let err = resolve_speaker_model_path(missing.to_str()).unwrap_err();
+        assert!(
+            err.contains("does not exist") && err.contains("does-not-exist.onnx"),
+            "expected missing file message, got: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_speaker_model_path_accepts_existing_file() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = resolve_speaker_model_path(file.path().to_str()).unwrap();
+        assert_eq!(path, file.path());
+    }
 }
