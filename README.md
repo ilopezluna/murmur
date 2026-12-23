@@ -37,8 +37,9 @@ MURMUR_WHISPER_MODEL=./models/ggml-large-v3-turbo.bin \
 ```
 
 Optional:
+- `MURMUR_WHISPER_SERVER_URL=http://127.0.0.1:8080`: sends clips to a persistent `whisper-server` daemon (keeps the model loaded in RAM/Metal for sub-second transcription instead of reloading `whisper-cli` per clip). Start it with `whisper-server -m ./models/ggml-large-v3-turbo.bin --port 8080 -bs 5`.
 - `MURMUR_WHISPER_LANGUAGES=ca,es,en` (default): restricts auto-detected languages to this allow-list (re-transcribing with the first/primary language if `-l auto` drifts outside it). Set a single code (e.g. `ca`) to force that language directly.
-- `MURMUR_WHISPER_PROMPT`: optional initial vocabulary/orthography prompt passed to `whisper-cli --prompt`.
+- `MURMUR_WHISPER_PROMPT`: optional initial vocabulary/orthography prompt passed to Whisper.
 - `MURMUR_VAD_MODEL=./models/ggml-silero-v6.2.0.bin`: enables `whisper-cli`'s built-in Silero VAD (`--vad`).
 
 The server listens on `0.0.0.0:8787`. Expose it over HTTPS (for example, `tailscale serve 8787`) so the bearer token is never sent in cleartext.
