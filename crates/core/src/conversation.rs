@@ -21,7 +21,10 @@ pub struct ConversationSegment {
 
 impl ConversationSegment {
     pub fn end_at(&self) -> DateTime<Utc> {
-        self.captured_at + Duration::milliseconds(self.duration_ms.max(0))
+        let clamped_ms = self.duration_ms.clamp(0, 86_400_000);
+        self.captured_at
+            .checked_add_signed(Duration::milliseconds(clamped_ms))
+            .unwrap_or(self.captured_at)
     }
 }
 

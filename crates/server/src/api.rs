@@ -21,9 +21,11 @@ use tokio::sync::Semaphore;
 
 use crate::db::{ClipCaptureMetadata, DbError, SqliteStore, TimelineEntry};
 use crate::pipeline::{
-    AudioFormat, PipelineError, PipelineProcessor, SpeakerEmbedder, Transcriber,
-    VoiceActivityDetector,
+    AudioFormat, MAX_DECODED_SAMPLES, PipelineError, PipelineProcessor, SpeakerEmbedder,
+    TARGET_SAMPLE_RATE, Transcriber, VoiceActivityDetector,
 };
+
+const MAX_CLIP_DURATION_MS: i64 = (MAX_DECODED_SAMPLES as i64 * 1000) / TARGET_SAMPLE_RATE as i64;
 
 /// Maximum WAV payload accepted by `POST /api/clips` (64 MiB, ~34 min at 16 kHz mono PCM16).
 pub const MAX_CLIP_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
@@ -233,7 +235,7 @@ where
         .get("x-duration-ms")
         .and_then(|v| v.to_str().ok())
         .and_then(|raw| raw.trim().parse::<i64>().ok())
-        .filter(|&d| d >= 0);
+        .filter(|&d| (0..=MAX_CLIP_DURATION_MS).contains(&d));
     let mean_rms = headers
         .get("x-mean-rms")
         .and_then(|v| v.to_str().ok())
@@ -245,7 +247,7 @@ where
         .and_then(|raw| raw.trim().parse::<i32>().ok())
         .filter(|m| (-840..=840).contains(m));
 
-    let capture_meta = ClipCaptureMetadata {
+    let mut capture_meta = ClipCaptureMetadata {
         captured_at,
         duration_ms,
         mean_rms,
@@ -280,10 +282,19 @@ where
         .map_err(|_| ApiError::Internal("extraction semaphore closed".to_string()))?;
     let processor = state.processor.clone();
     let temp_path = temp_file.path().to_path_buf();
-    let items = tokio::task::spawn_blocking(move || processor.extract_segments(&temp_path))
-        .await
-        .map_err(|e| ApiError::Internal(format!("pipeline worker panicked: {e}")))??;
+    let (items, audio_stats) =
+        tokio::task::spawn_blocking(move || processor.extract_segments_with_stats(&temp_path))
+            .await
+            .map_err(|e| ApiError::Internal(format!("pipeline worker panicked: {e}")))??;
     drop(_permit);
+
+    if capture_meta.duration_ms.is_none() {
+        let computed_ms = ((audio_stats.duration_secs as f64) * 1000.0).round() as i64;
+        capture_meta.duration_ms = Some(computed_ms.clamp(0, MAX_CLIP_DURATION_MS));
+    }
+    if capture_meta.mean_rms.is_none() {
+        capture_meta.mean_rms = Some(audio_stats.rms as f64);
+    }
 
     if items.is_empty() {
         eprintln!(
