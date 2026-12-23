@@ -33,12 +33,16 @@ class StubEngine:
         self.calls: list[tuple[int, str | None, str | None]] = []
 
     def transcribe_wav(
-        self, wav_bytes: bytes, language: str | None = None, prompt: str | None = None
+        self,
+        wav_bytes: bytes,
+        language: str | None = None,
+        prompt: str | None = None,
+        languages: list[str] | None = None,
     ) -> dict[str, object]:
         self.calls.append((len(wav_bytes), language, prompt))
         return {
             "text": "Bon dia",
-            "language": language or "ca",
+            "language": language or (languages[0] if languages else "ca"),
             "language_probability": 0.93,
             "segments": [{"start": 0.0, "end": 0.2, "text": "Bon dia"}],
         }
@@ -117,6 +121,17 @@ class AsrSidecarTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_select_allowed_language_renormalizes_probabilities(self) -> None:
+        all_probs = [("fr", 0.50), ("ca", 0.30), ("es", 0.15), ("en", 0.05)]
+        lang, prob = asr_server.select_allowed_language(all_probs, ["ca", "es", "en"])
+        self.assertEqual(lang, "ca")
+        # 0.30 / (0.30 + 0.15 + 0.05) = 0.60
+        self.assertAlmostEqual(prob or 0.0, 0.6, places=4)
+
+        none_lang, none_prob = asr_server.select_allowed_language([("fr", 0.9)], ["ca", "es"])
+        self.assertIsNone(none_lang)
+        self.assertIsNone(none_prob)
 
     def test_pyannote_diarizer_model_fallback_and_auth_retry(self) -> None:
         import sys

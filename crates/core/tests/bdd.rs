@@ -4,6 +4,9 @@ use murmur_core::conversation::{
     Conversation, ConversationSegment, DEFAULT_CONVERSATION_GAP_SECS,
     group_into_conversations_with_gap, local_day_bounds,
 };
+use murmur_core::language::{
+    LanguageDecision, LanguagePolicy, LanguageSource, PreviousLanguage, decide_language,
+};
 use murmur_core::retention::{ClipRecord, RetentionEvaluation, RetentionPolicy};
 use murmur_core::speaker::{Embedding, SpeakerRegistry};
 
@@ -18,6 +21,9 @@ pub struct MurmurWorld {
     conversation_gap_secs: i64,
     conv_segments: Vec<ConversationSegment>,
     conversations: Vec<Conversation>,
+    lang_policy: LanguagePolicy,
+    prev_lang: Option<PreviousLanguage>,
+    lang_decision: Option<LanguageDecision>,
 }
 
 impl Default for MurmurWorld {
@@ -32,6 +38,9 @@ impl Default for MurmurWorld {
             conversation_gap_secs: DEFAULT_CONVERSATION_GAP_SECS,
             conv_segments: Vec::new(),
             conversations: Vec::new(),
+            lang_policy: LanguagePolicy::default(),
+            prev_lang: None,
+            lang_decision: None,
         }
     }
 }
@@ -224,6 +233,64 @@ fn check_conversation_order(
     let conv = &world.conversations[conv_idx - 1];
     assert_eq!(conv.segments.first().unwrap().text, first_text);
     assert_eq!(conv.segments.last().unwrap().text, last_text);
+}
+
+#[given(
+    regex = r#"^allowed languages "([^"]+)" with min duration ([0-9.]+) s and min prob ([0-9.]+)$"#
+)]
+fn set_language_policy(world: &mut MurmurWorld, langs: String, min_secs: f32, min_prob: f32) {
+    world.lang_policy = LanguagePolicy {
+        allowed: langs
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        min_secs,
+        min_prob,
+        ..LanguagePolicy::default()
+    };
+    world.prev_lang = None;
+    world.lang_decision = None;
+}
+
+#[given(regex = r#"^the previous clip was in "([^"]+)" (\d+) seconds ago$"#)]
+fn set_previous_clip_language(world: &mut MurmurWorld, lang: String, secs_ago: i64) {
+    world.prev_lang = Some(PreviousLanguage {
+        language: lang,
+        at: world.now - Duration::seconds(secs_ago),
+    });
+}
+
+#[when(
+    regex = r#"^a clip of ([0-9.]+) seconds is detected as "([^"]+)" with probability ([0-9.]+)$"#
+)]
+fn evaluate_language_decision(
+    world: &mut MurmurWorld,
+    duration_secs: f32,
+    detected: String,
+    prob: f32,
+) {
+    world.lang_decision = Some(decide_language(
+        &world.lang_policy,
+        duration_secs,
+        Some(&detected),
+        Some(prob),
+        world.prev_lang.as_ref(),
+        world.now,
+    ));
+}
+
+#[then(regex = r#"^the chosen language is "([^"]+)" from "([^"]+)"$"#)]
+fn assert_language_decision(world: &mut MurmurWorld, expected_lang: String, expected_src: String) {
+    let dec = world.lang_decision.as_ref().expect("decision computed");
+    assert_eq!(dec.language, expected_lang);
+    let src = match expected_src.as_str() {
+        "detected" => LanguageSource::Detected,
+        "inherited" => LanguageSource::Inherited,
+        "primary" => LanguageSource::Primary,
+        other => panic!("unknown language source `{other}`"),
+    };
+    assert_eq!(dec.source, src);
 }
 
 #[tokio::main]

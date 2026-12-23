@@ -282,8 +282,9 @@ where
         .map_err(|_| ApiError::Internal("extraction semaphore closed".to_string()))?;
     let processor = state.processor.clone();
     let temp_path = temp_file.path().to_path_buf();
+    let clip_time = capture_meta.captured_at.unwrap_or(recorded_at);
     let (extracted, audio_stats) = tokio::task::spawn_blocking(move || {
-        processor.extract_diarized_segments_with_stats(&temp_path)
+        processor.extract_diarized_segments_with_stats_at(&temp_path, clip_time)
     })
     .await
     .map_err(|e| ApiError::Internal(format!("pipeline worker panicked: {e}")))??;
@@ -313,6 +314,7 @@ where
         .iter()
         .map(|s| (s.start_secs, s.end_secs))
         .collect();
+    let languages: Vec<Option<String>> = extracted.iter().map(|s| s.language.clone()).collect();
 
     let mut store = state
         .store
@@ -347,12 +349,13 @@ where
     };
     let clip_tuple = clip_meta.as_ref().map(|(id, p)| (*id, p.as_str()));
 
-    let segments = match store.record_clip_batch_with_meta_and_offsets(
+    let segments = match store.record_clip_batch_full(
         &mut registry,
         Some(&clip_id),
         clip_tuple,
         &items,
         &offsets,
+        &languages,
         recorded_at,
         &capture_meta,
     ) {
@@ -377,6 +380,7 @@ where
                 .segment_attribution(seg.id)
                 .unwrap_or((&seg.cluster_id, None));
             let (start_secs, end_secs) = offsets.get(idx).copied().unwrap_or((None, None));
+            let language = languages.get(idx).cloned().flatten();
             TimelineEntry {
                 id: seg.id,
                 cluster_id: seg.cluster_id.clone(),
@@ -388,6 +392,7 @@ where
                 clip_id: keep_audio.then(|| clip_id.clone()),
                 start_secs,
                 end_secs,
+                language,
             }
         })
         .collect();

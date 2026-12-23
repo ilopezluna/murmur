@@ -37,6 +37,37 @@ FALLBACK_DIARIZE_MODEL = "pyannote/speaker-diarization-3.1"
 MAX_AUDIO_BYTES = 64 * 1024 * 1024
 
 
+def select_allowed_language(
+    all_probs: list[tuple[str, float]],
+    allowed: list[str],
+) -> tuple[str | None, float | None]:
+    """Filters language probabilities to `allowed`, renormalizes them, and picks the argmax."""
+    allowed_set = {lang.strip().lower() for lang in allowed if lang.strip()}
+    if not allowed_set or not all_probs:
+        return None, None
+    filtered = [
+        (str(lang).strip().lower(), max(0.0, float(prob)))
+        for lang, prob in all_probs
+        if str(lang).strip().lower() in allowed_set
+    ]
+    total = sum(p for _, p in filtered)
+    if total <= 0.0:
+        return None, None
+    best_lang, best_raw = max(filtered, key=lambda item: item[1])
+    return best_lang, round(best_raw / total, 4)
+
+
+def parse_languages_param(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    seen: list[str] = []
+    for part in raw.split(","):
+        code = part.strip().lower()
+        if code and code not in seen:
+            seen.append(code)
+    return seen
+
+
 class FasterWhisperEngine:
     """Loads a faster-whisper model once and transcribes 16 kHz mono WAV bytes."""
 
@@ -69,13 +100,27 @@ class FasterWhisperEngine:
         wav_bytes: bytes,
         language: str | None = None,
         prompt: str | None = None,
+        languages: list[str] | None = None,
     ) -> dict[str, Any]:
         model = self.load()
         with tempfile.NamedTemporaryFile(prefix="murmur-asr-", suffix=".wav", delete=True) as tmp:
             tmp.write(wav_bytes)
             tmp.flush()
+            forced_lang = language or None
+            renorm_prob: float | None = None
+
+            if forced_lang is None and languages and hasattr(model, "detect_language"):
+                from faster_whisper import decode_audio
+
+                audio = decode_audio(tmp.name, sampling_rate=16000)
+                _, _, all_probs = model.detect_language(audio)
+                chosen, prob = select_allowed_language(all_probs, languages)
+                if chosen is not None:
+                    forced_lang = chosen
+                    renorm_prob = prob
+
             kwargs: dict[str, Any] = {
-                "language": language or None,
+                "language": forced_lang,
                 "beam_size": self.beam_size,
                 "vad_filter": False,
             }
@@ -92,14 +137,19 @@ class FasterWhisperEngine:
                 if seg.text and seg.text.strip()
             ]
         full_text = " ".join(s["text"] for s in segments).strip()
+        out_lang = forced_lang or (
+            str(info.language).lower() if getattr(info, "language", None) else None
+        )
+        if renorm_prob is not None:
+            out_prob = renorm_prob
+        elif getattr(info, "language_probability", None) is not None:
+            out_prob = round(float(info.language_probability), 4)
+        else:
+            out_prob = None
         return {
             "text": full_text,
-            "language": str(info.language).lower() if getattr(info, "language", None) else None,
-            "language_probability": (
-                round(float(info.language_probability), 4)
-                if getattr(info, "language_probability", None) is not None
-                else None
-            ),
+            "language": out_lang,
+            "language_probability": out_prob,
             "segments": segments,
         }
 
@@ -174,12 +224,18 @@ def handle_transcribe(
     wav_bytes: bytes,
     language: str | None = None,
     prompt: str | None = None,
+    languages: str | None = None,
 ) -> dict[str, Any]:
     validate_wav_16khz_mono(wav_bytes)
     lang = (language or "").strip().lower() or None
     if lang == "auto":
         lang = None
     clean_prompt = (prompt or "").strip() or None
+    allowed_langs = parse_languages_param(languages)
+    if allowed_langs:
+        return engine.transcribe_wav(
+            wav_bytes, language=lang, prompt=clean_prompt, languages=allowed_langs
+        )
     return engine.transcribe_wav(wav_bytes, language=lang, prompt=clean_prompt)
 
 
@@ -234,7 +290,10 @@ def make_stdlib_handler(engine: Any, diarizer: Any = None):
                     qs = parse_qs(parsed.query)
                     language = qs.get("language", [None])[0]
                     prompt = qs.get("prompt", [None])[0]
-                    result = handle_transcribe(engine, body, language=language, prompt=prompt)
+                    languages = qs.get("languages", [None])[0]
+                    result = handle_transcribe(
+                        engine, body, language=language, prompt=prompt, languages=languages
+                    )
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
@@ -283,11 +342,17 @@ def create_app(engine: Any = None, diarizer: Any = None):
         request: Request,
         language: str | None = Query(default=None),
         prompt: str | None = Query(default=None),
+        languages: str | None = Query(default=None),
     ) -> dict[str, Any]:
         body = await _read_bounded_body(request)
         try:
             return await asyncio.to_thread(
-                handle_transcribe, active_engine, body, language=language, prompt=prompt
+                handle_transcribe,
+                active_engine,
+                body,
+                language=language,
+                prompt=prompt,
+                languages=languages,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

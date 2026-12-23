@@ -4,11 +4,12 @@ use std::ffi::OsString;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use hound::{SampleFormat, WavReader};
+use murmur_core::language::{LanguagePolicy, PreviousLanguage, decide_language};
 use murmur_core::speaker::{Embedding, SpeakerRegistry, TranscriptSegment};
 use serde::Deserialize;
 use thiserror::Error;
@@ -84,6 +85,23 @@ pub trait VoiceActivityDetector: Send + Sync {
 /// Transcribes a 16 kHz mono PCM speech segment into text.
 pub trait Transcriber: Send + Sync {
     fn transcribe(&self, pcm_16khz: &[f32]) -> Result<String, PipelineError>;
+
+    /// Transcribes and optionally returns the resolved ISO-639-1 language code.
+    fn transcribe_with_language(
+        &self,
+        pcm_16khz: &[f32],
+    ) -> Result<(String, Option<String>), PipelineError> {
+        Ok((self.transcribe(pcm_16khz)?, None))
+    }
+
+    /// Transcribes using the clip's capture timestamp for conversation-level language history.
+    fn transcribe_with_language_at(
+        &self,
+        pcm_16khz: &[f32],
+        _clip_time: DateTime<Utc>,
+    ) -> Result<(String, Option<String>), PipelineError> {
+        self.transcribe_with_language(pcm_16khz)
+    }
 }
 
 /// Extracts a fixed-dimension voice embedding from a 16 kHz mono PCM speech segment.
@@ -276,6 +294,7 @@ pub struct ExtractedSegment {
     pub embedding: Embedding,
     pub start_secs: Option<f32>,
     pub end_secs: Option<f32>,
+    pub language: Option<String>,
 }
 
 /// Supported uploaded/retained clip container formats.
@@ -1038,6 +1057,9 @@ pub struct HttpAsrTranscriber {
     endpoint: String,
     pub allowed_languages: Vec<String>,
     pub initial_prompt: Option<String>,
+    pub lang_min_secs: f32,
+    pub lang_min_prob: f32,
+    last_language: Arc<Mutex<Option<PreviousLanguage>>>,
 }
 
 impl HttpAsrTranscriber {
@@ -1059,6 +1081,7 @@ impl HttpAsrTranscriber {
             .build()
             .map_err(|e| PipelineError::Transcription(e.to_string()))?;
 
+        let defaults = LanguagePolicy::default();
         Ok(Self {
             client,
             endpoint,
@@ -1067,6 +1090,9 @@ impl HttpAsrTranscriber {
                 .map(|s| (*s).to_string())
                 .collect(),
             initial_prompt: None,
+            lang_min_secs: defaults.min_secs,
+            lang_min_prob: defaults.min_prob,
+            last_language: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -1080,6 +1106,21 @@ impl HttpAsrTranscriber {
         self
     }
 
+    pub fn with_language_thresholds(mut self, min_secs: f32, min_prob: f32) -> Self {
+        self.lang_min_secs = min_secs;
+        self.lang_min_prob = min_prob;
+        self
+    }
+
+    fn language_policy(&self) -> LanguagePolicy {
+        LanguagePolicy {
+            allowed: self.allowed_languages.clone(),
+            min_secs: self.lang_min_secs,
+            min_prob: self.lang_min_prob,
+            ..LanguagePolicy::default()
+        }
+    }
+
     pub fn post_transcribe(
         &self,
         wav_bytes: &[u8],
@@ -1091,12 +1132,14 @@ impl HttpAsrTranscriber {
             .header(reqwest::header::CONTENT_TYPE, "audio/wav")
             .body(wav_bytes.to_vec());
 
-        let mut query: Vec<(&str, &str)> = Vec::new();
+        let mut query: Vec<(&str, String)> = Vec::new();
         if let Some(lang) = language.filter(|l| !l.is_empty() && *l != "auto") {
-            query.push(("language", lang));
+            query.push(("language", lang.to_string()));
+        } else if !self.allowed_languages.is_empty() {
+            query.push(("languages", self.allowed_languages.join(",")));
         }
         if let Some(prompt) = self.initial_prompt.as_deref() {
-            query.push(("prompt", prompt));
+            query.push(("prompt", prompt.to_string()));
         }
         if !query.is_empty() {
             req = req.query(&query);
@@ -1123,10 +1166,28 @@ impl HttpAsrTranscriber {
 
 impl Transcriber for HttpAsrTranscriber {
     fn transcribe(&self, pcm_16khz: &[f32]) -> Result<String, PipelineError> {
+        Ok(self.transcribe_with_language(pcm_16khz)?.0)
+    }
+
+    fn transcribe_with_language(
+        &self,
+        pcm_16khz: &[f32],
+    ) -> Result<(String, Option<String>), PipelineError> {
+        self.transcribe_with_language_at(pcm_16khz, Utc::now())
+    }
+
+    fn transcribe_with_language_at(
+        &self,
+        pcm_16khz: &[f32],
+        clip_time: DateTime<Utc>,
+    ) -> Result<(String, Option<String>), PipelineError> {
         let started = Instant::now();
         let wav_bytes = encode_wav_16khz_mono(pcm_16khz)?;
+        let policy = self.language_policy();
+        let duration_secs = pcm_16khz.len() as f32 / TARGET_SAMPLE_RATE as f32;
+        let prev = self.last_language.lock().ok().and_then(|g| g.clone());
 
-        if let [only_lang] = self.allowed_languages.as_slice() {
+        if let [only_lang] = policy.allowed.as_slice() {
             let resp = self.post_transcribe(&wav_bytes, Some(only_lang))?;
             let text = resp.text.trim().to_string();
             eprintln!(
@@ -1134,7 +1195,29 @@ impl Transcriber for HttpAsrTranscriber {
                 started.elapsed().as_millis(),
                 text.len()
             );
-            return Ok(text);
+            return Ok((text, Some(only_lang.clone())));
+        }
+
+        // Short clip: skip auto-detection and force inherited or primary language directly.
+        if duration_secs < policy.min_secs {
+            let decision =
+                decide_language(&policy, duration_secs, None, None, prev.as_ref(), clip_time);
+            let resp = self.post_transcribe(&wav_bytes, Some(&decision.language))?;
+            let text = resp.text.trim().to_string();
+            if let Ok(mut guard) = self.last_language.lock() {
+                *guard = Some(PreviousLanguage {
+                    language: decision.language.clone(),
+                    at: clip_time,
+                });
+            }
+            eprintln!(
+                "[asr-sidecar] short={duration_secs:.2}s lang={} ({:?}) elapsed_ms={} chars={}",
+                decision.language,
+                decision.source,
+                started.elapsed().as_millis(),
+                text.len()
+            );
+            return Ok((text, Some(decision.language)));
         }
 
         let resp = self.post_transcribe(&wav_bytes, None)?;
@@ -1143,29 +1226,40 @@ impl Transcriber for HttpAsrTranscriber {
             .as_deref()
             .map(normalize_whisper_language)
             .filter(|s| !s.is_empty());
+        let prob = resp.language_probability.map(|p| p as f32);
+        let decision = decide_language(
+            &policy,
+            duration_secs,
+            detected.as_deref(),
+            prob,
+            prev.as_ref(),
+            clip_time,
+        );
 
-        if let Some(primary) = self.allowed_languages.first()
-            && let Some(det) = detected.as_deref()
-            && !self.allowed_languages.iter().any(|l| l == det)
-        {
-            let fallback = self.post_transcribe(&wav_bytes, Some(primary))?;
-            let text = fallback.text.trim().to_string();
-            eprintln!(
-                "[asr-sidecar] lang=auto detected={det} drifted->retry={primary} elapsed_ms={} chars={}",
-                started.elapsed().as_millis(),
-                text.len()
-            );
-            return Ok(text);
+        let final_text = if detected.as_deref() != Some(decision.language.as_str()) {
+            let fallback = self.post_transcribe(&wav_bytes, Some(&decision.language))?;
+            fallback.text.trim().to_string()
+        } else {
+            resp.text.trim().to_string()
+        };
+
+        if let Ok(mut guard) = self.last_language.lock() {
+            *guard = Some(PreviousLanguage {
+                language: decision.language.clone(),
+                at: clip_time,
+            });
         }
 
-        let text = resp.text.trim().to_string();
         eprintln!(
-            "[asr-sidecar] lang=auto detected={} elapsed_ms={} chars={}",
+            "[asr-sidecar] lang={} ({:?}, det={}, p={:.2}) elapsed_ms={} chars={}",
+            decision.language,
+            decision.source,
             detected.as_deref().unwrap_or("unknown"),
+            prob.unwrap_or(0.0),
             started.elapsed().as_millis(),
-            text.len()
+            final_text.len()
         );
-        Ok(text)
+        Ok((final_text, Some(decision.language)))
     }
 }
 
@@ -1229,6 +1323,15 @@ where
         &self,
         audio_path: &Path,
     ) -> Result<(Vec<ExtractedSegment>, AudioStats), PipelineError> {
+        self.extract_diarized_segments_with_stats_at(audio_path, Utc::now())
+    }
+
+    /// Like `extract_diarized_segments_with_stats`, passing the clip's capture timestamp for language history.
+    pub fn extract_diarized_segments_with_stats_at(
+        &self,
+        audio_path: &Path,
+        clip_time: DateTime<Utc>,
+    ) -> Result<(Vec<ExtractedSegment>, AudioStats), PipelineError> {
         let started = Instant::now();
         let pcm = decode_audio_16khz_mono(audio_path)?;
         let stats = compute_audio_stats(&pcm);
@@ -1239,7 +1342,8 @@ where
         for window in windows {
             let slice = &pcm[window.start..window.end];
             if self.diarizer.is_noop() {
-                let text = self.transcriber.transcribe(slice)?;
+                let (text, language) =
+                    self.transcriber.transcribe_with_language_at(slice, clip_time)?;
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -1250,6 +1354,7 @@ where
                     embedding,
                     start_secs: None,
                     end_secs: None,
+                    language,
                 });
                 continue;
             }
@@ -1269,7 +1374,9 @@ where
                     continue;
                 }
                 let turn_slice = &slice[start_idx..end_idx];
-                let text = self.transcriber.transcribe(turn_slice)?;
+                let (text, language) = self
+                    .transcriber
+                    .transcribe_with_language_at(turn_slice, clip_time)?;
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -1280,6 +1387,7 @@ where
                     embedding,
                     start_secs: Some(window_offset_secs + turn.start_secs),
                     end_secs: Some(window_offset_secs + turn.end_secs),
+                    language,
                 });
             }
         }

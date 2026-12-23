@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use murmur_core::conversation::DEFAULT_CONVERSATION_GAP_SECS;
+use murmur_core::language::{DEFAULT_LANG_MIN_PROB, DEFAULT_LANG_MIN_SECS};
 use murmur_core::speaker::{DEFAULT_MATCH_THRESHOLD, DEFAULT_SUGGESTION_THRESHOLD, Embedding};
 use tokio::sync::Semaphore;
 
@@ -39,6 +40,31 @@ impl Transcriber for ServerTranscriber {
             ServerTranscriber::AsrSidecar(asr) => asr.transcribe(pcm_16khz),
             ServerTranscriber::Cli(cli) => cli.transcribe(pcm_16khz),
             ServerTranscriber::Http(http) => http.transcribe(pcm_16khz),
+        }
+    }
+
+    fn transcribe_with_language(
+        &self,
+        pcm_16khz: &[f32],
+    ) -> Result<(String, Option<String>), PipelineError> {
+        match self {
+            ServerTranscriber::AsrSidecar(asr) => asr.transcribe_with_language(pcm_16khz),
+            ServerTranscriber::Cli(cli) => cli.transcribe_with_language(pcm_16khz),
+            ServerTranscriber::Http(http) => http.transcribe_with_language(pcm_16khz),
+        }
+    }
+
+    fn transcribe_with_language_at(
+        &self,
+        pcm_16khz: &[f32],
+        clip_time: chrono::DateTime<Utc>,
+    ) -> Result<(String, Option<String>), PipelineError> {
+        match self {
+            ServerTranscriber::AsrSidecar(asr) => {
+                asr.transcribe_with_language_at(pcm_16khz, clip_time)
+            }
+            ServerTranscriber::Cli(cli) => cli.transcribe_with_language_at(pcm_16khz, clip_time),
+            ServerTranscriber::Http(http) => http.transcribe_with_language_at(pcm_16khz, clip_time),
         }
     }
 }
@@ -110,6 +136,9 @@ fn main() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let lang_min_secs = env_f32("MURMUR_LANG_MIN_SECS").unwrap_or(DEFAULT_LANG_MIN_SECS);
+    let lang_min_prob = env_f32("MURMUR_LANG_MIN_PROB").unwrap_or(DEFAULT_LANG_MIN_PROB);
+
     // Build transcriber (including reqwest::blocking::Client) outside the Tokio runtime so
     // its internal runtime never panics on construction or drop.
     // Priority: MURMUR_ASR_URL (Python sidecar) > MURMUR_WHISPER_SERVER_URL > whisper-cli.
@@ -118,7 +147,8 @@ fn main() {
             HttpAsrTranscriber::new(url)
                 .expect("invalid MURMUR_ASR_URL")
                 .with_allowed_languages(allowed_languages)
-                .with_initial_prompt(initial_prompt),
+                .with_initial_prompt(initial_prompt)
+                .with_language_thresholds(lang_min_secs, lang_min_prob),
         ),
         (None, Some(url)) => ServerTranscriber::Http(
             WhisperServerTranscriber::new(url)
