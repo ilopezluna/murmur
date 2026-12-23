@@ -179,14 +179,17 @@ def run_faster_whisper(
     wav_path: Path,
     lang: str,
     beam_size: int,
+    prompt: str | None = None,
 ) -> dict[str, object]:
     t0 = time.monotonic()
-    segments, info = model.transcribe(
-        str(wav_path),
-        language=None if lang == "auto" else lang,
-        beam_size=beam_size,
-        vad_filter=False,
-    )
+    kwargs: dict[str, object] = {
+        "language": None if lang == "auto" else lang,
+        "beam_size": beam_size,
+        "vad_filter": False,
+    }
+    if prompt:
+        kwargs["initial_prompt"] = prompt
+    segments, info = model.transcribe(str(wav_path), **kwargs)
     text = " ".join(seg.text.strip() for seg in segments).strip()
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     return {
@@ -257,7 +260,7 @@ def main() -> int:
         help="Comma-separated languages to evaluate (default: auto,ca,es)",
     )
     parser.add_argument("--beam-size", type=int, default=5, help="Beam size (both backends)")
-    parser.add_argument("--prompt", default=None, help="Optional initial prompt for whisper-cli")
+    parser.add_argument("--prompt", default=None, help="Optional initial prompt for whisper-cli or faster-whisper")
     parser.add_argument(
         "--limit",
         type=int,
@@ -309,16 +312,47 @@ def main() -> int:
             # shortcut: CPU int8 only (Apple Silicon safe default); add device/compute-type flags if a GPU host appears
             fw_model = WhisperModel(args.model, device="cpu", compute_type="int8")
             transcribe = lambda wav, lang: run_faster_whisper(  # noqa: E731
-                fw_model, wav, lang, args.beam_size
+                fw_model, wav, lang, args.beam_size, args.prompt
             )
+    else:
+        transcribe = None
 
     langs = [l.strip() for l in args.langs.split(",") if l.strip()]
     if not clips:
         print("No retained audio clips found.")
         return 0
 
+    ok = evaluate_clips(
+        clips=clips,
+        langs=langs,
+        transcribe=transcribe,
+        is_golden=args.golden is not None,
+        backend=args.backend,
+        model_name=str(args.model),
+        only_stats=args.only_stats,
+        out_path=args.out,
+    )
+    if not ok:
+        print("error: no clip was transcribed successfully", file=sys.stderr)
+        return 1
+    if args.out:
+        print(f"\nWrote JSONL report to {args.out}")
+    return 0
+
+
+def evaluate_clips(
+    clips: list[dict[str, object]],
+    langs: list[str],
+    transcribe,
+    is_golden: bool,
+    backend: str,
+    model_name: str,
+    only_stats: bool,
+    out_path: Path | None,
+) -> bool:
     wer_totals: dict[str, list[float]] = {lang: [] for lang in langs}
     wer_by_label: dict[tuple[str, str], list[float]] = {}
+    wer_by_condition: dict[tuple[str, str], list[float]] = {}
     elapsed_s: dict[str, list[float]] = {lang: [] for lang in langs}
     audio_s: dict[str, float] = {lang: 0.0 for lang in langs}
     empty_outputs: dict[str, int] = {lang: 0 for lang in langs}
@@ -327,7 +361,7 @@ def main() -> int:
     noise_evaluated: dict[str, int] = {lang: 0 for lang in langs}
     noise_errors: dict[str, int] = {lang: 0 for lang in langs}
 
-    out_file = args.out.open("w", encoding="utf-8") if args.out else None
+    out_file = out_path.open("w", encoding="utf-8") if out_path else None
     try:
         for idx, clip in enumerate(clips, start=1):
             wav_path = Path(str(clip["file_path"]))
@@ -348,19 +382,21 @@ def main() -> int:
                     f"  audio:  duration={stats['duration_s']:.2f}s  "
                     f"rms={stats['rms']:.4f}  peak={stats['peak']:.4f}"
                 )
-            print(f"  stored: {clip['stored_text']}")
+            print(f"  stored: {clip.get('stored_text', '')}")
             expected_text = clip.get("expected_text")
             verdict = clip.get("verdict")
-            if verdict:
-                print(f"  golden: [{verdict}] {expected_text or '<silence/noise>'}")
+            is_blind = bool(clip.get("blind"))
+            if verdict or is_blind:
+                tag = f"{verdict},blind" if (verdict and is_blind) else (verdict or "blind")
+                print(f"  golden: [{tag}] {expected_text or '<silence/noise>'}")
 
             runs: dict[str, object] = {}
-            if not args.only_stats:
+            if not only_stats:
                 for lang in langs:
                     try:
                         res = transcribe(wav_path, lang)
                     except Exception as exc:  # a backend failure on one clip must not abort the run
-                        res: dict[str, object] = {"error": str(exc), "elapsed_ms": 0}
+                        res = {"error": str(exc), "elapsed_ms": 0}
                     if "error" in res:
                         runs[lang] = res
                         run_errors[lang] += 1
@@ -369,18 +405,22 @@ def main() -> int:
                         print(f"  {lang:>6}: ERROR ({res['error']})")
                     else:
                         wer_str = ""
-                        if verdict in {"good", "bad"} and isinstance(expected_text, str):
+                        if verdict == "noise":
+                            noise_evaluated[lang] += 1
+                            if normalize_words(str(res["text"])):
+                                noise_false_positives[lang] += 1
+                                wer_str = " [HALLUCINATION]"
+                        elif (is_blind or verdict in {"good", "bad"}) and isinstance(expected_text, str):
+                            # Always score against expected_text (never treat 'good' as 0% WER).
                             wer = word_error_rate(expected_text, str(res["text"]))
                             res["wer"] = round(wer, 4)
                             wer_totals[lang].append(wer)
                             label = str(clip.get("expected_lang") or "unlabelled")
                             wer_by_label.setdefault((lang, label), []).append(wer)
+                            cond = str(clip.get("condition") or "").strip()
+                            if cond:
+                                wer_by_condition.setdefault((lang, cond), []).append(wer)
                             wer_str = f" [WER={wer * 100:.1f}%]"
-                        elif verdict == "noise":
-                            noise_evaluated[lang] += 1
-                            if normalize_words(str(res["text"])):
-                                noise_false_positives[lang] += 1
-                                wer_str = " [HALLUCINATION]"
                         runs[lang] = res
                         elapsed_s[lang].append(cast(float, res["elapsed_ms"]) / 1000.0)
                         audio_s[lang] += cast(float, stats["duration_s"])
@@ -400,9 +440,9 @@ def main() -> int:
         if out_file is not None:
             out_file.close()
 
-    if args.golden is not None and not args.only_stats:
+    if is_golden and not only_stats:
         print("\n=== Golden Set Summary ===")
-        print(f"  backend={args.backend} model={args.model} clips={len(clips)}")
+        print(f"  backend={backend} model={model_name} clips={len(clips)}")
         for lang in langs:
             scores = wer_totals[lang]
             timings = elapsed_s[lang]
@@ -427,14 +467,11 @@ def main() -> int:
         for (lang, label), scores in sorted(wer_by_label.items()):
             avg = sum(scores) / len(scores) * 100.0
             print(f"  {lang:>6}/label={label}: mean WER={avg:.1f}% (n={len(scores)})")
+        for (lang, cond), scores in sorted(wer_by_condition.items()):
+            avg = sum(scores) / len(scores) * 100.0
+            print(f"  {lang:>6}/condition={cond}: mean WER={avg:.1f}% (n={len(scores)})")
 
-    if not args.only_stats and not any(elapsed_s.values()):
-        print("error: no clip was transcribed successfully", file=sys.stderr)
-        return 1
-
-    if args.out:
-        print(f"\nWrote JSONL report to {args.out}")
-    return 0
+    return only_stats or any(elapsed_s.values())
 
 
 if __name__ == "__main__":
