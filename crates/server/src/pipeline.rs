@@ -676,20 +676,39 @@ where
             items.push((trimmed.to_string(), embedding));
         }
 
-        let preview = items
-            .first()
-            .map(|(t, _)| t.as_str())
-            .unwrap_or("<empty/skipped>");
-        eprintln!(
-            "[pipeline] duration={:.2}s rms={:.4} peak={:.4} windows={} segments={} elapsed_ms={} text={:?}",
-            stats.duration_secs,
-            stats.rms,
-            stats.peak,
-            window_count,
-            items.len(),
-            started.elapsed().as_millis(),
-            preview
+        let total_chars: usize = items.iter().map(|(t, _)| t.chars().count()).sum();
+        let log_transcripts = matches!(
+            std::env::var("MURMUR_LOG_TRANSCRIPTS").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE")
         );
+        if log_transcripts {
+            let preview: String = items
+                .first()
+                .map(|(t, _)| t.chars().take(80).collect())
+                .unwrap_or_else(|| "<empty/skipped>".to_string());
+            eprintln!(
+                "[pipeline] duration={:.2}s rms={:.4} peak={:.4} windows={} segments={} chars={} elapsed_ms={} preview={:?}",
+                stats.duration_secs,
+                stats.rms,
+                stats.peak,
+                window_count,
+                items.len(),
+                total_chars,
+                started.elapsed().as_millis(),
+                preview
+            );
+        } else {
+            eprintln!(
+                "[pipeline] duration={:.2}s rms={:.4} peak={:.4} windows={} segments={} chars={} elapsed_ms={}",
+                stats.duration_secs,
+                stats.rms,
+                stats.peak,
+                window_count,
+                items.len(),
+                total_chars,
+                started.elapsed().as_millis(),
+            );
+        }
 
         Ok(items)
     }

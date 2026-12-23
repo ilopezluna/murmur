@@ -33,7 +33,7 @@ from pathlib import Path
 DETECTED_LANG_RE = re.compile(r"auto-detected language:\s*([a-zA-Z0-9_-]+)(?:\s*\(p\s*=\s*([0-9.]+)\))?")
 
 
-def wav_stats(path: Path) -> dict[str, float]:
+def wav_stats(path: Path) -> dict[str, object]:
     with wave.open(str(path), "rb") as wf:
         channels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
@@ -41,32 +41,54 @@ def wav_stats(path: Path) -> dict[str, float]:
         nframes = wf.getnframes()
         raw = wf.readframes(nframes)
 
-    if nframes == 0 or sampwidth != 2 or framerate == 0:
+    duration_s = round(nframes / framerate, 2) if framerate else 0.0
+    if nframes == 0 or framerate == 0:
         return {
-            "duration_s": round(nframes / framerate, 2) if framerate else 0.0,
+            "duration_s": duration_s,
             "rms": 0.0,
             "peak": 0.0,
-            "sample_rate": float(framerate),
-            "channels": float(channels),
+            "sample_rate": framerate,
+            "channels": channels,
+            "bits_per_sample": sampwidth * 8,
         }
 
-    total_samples = len(raw) // 2
-    samples = struct.unpack(f"<{total_samples}h", raw)
+    total_samples = len(raw) // sampwidth if sampwidth else 0
+    if sampwidth == 1:
+        samples = ((b - 128) / 128.0 for b in raw)
+    elif sampwidth == 2:
+        samples = (s / 32768.0 for s in struct.unpack(f"<{total_samples}h", raw))
+    elif sampwidth == 3:
+        samples = (
+            int.from_bytes(raw[i : i + 3], "little", signed=True) / 8388608.0
+            for i in range(0, total_samples * 3, 3)
+        )
+    elif sampwidth == 4:
+        samples = (s / 2147483648.0 for s in struct.unpack(f"<{total_samples}i", raw))
+    else:
+        return {
+            "duration_s": duration_s,
+            "rms": None,
+            "peak": None,
+            "sample_rate": framerate,
+            "channels": channels,
+            "bits_per_sample": sampwidth * 8,
+        }
+
     sum_sq = 0.0
     peak = 0.0
-    for s in samples:
-        norm = s / 32768.0
+    for norm in samples:
         a = abs(norm)
         if a > peak:
             peak = a
         sum_sq += norm * norm
-    rms = math.sqrt(sum_sq / total_samples)
+    rms = math.sqrt(sum_sq / total_samples) if total_samples else 0.0
     return {
-        "duration_s": round(nframes / framerate, 2),
+        "duration_s": duration_s,
         "rms": round(rms, 4),
         "peak": round(peak, 4),
-        "sample_rate": float(framerate),
-        "channels": float(channels),
+        "sample_rate": framerate,
+        "channels": channels,
+        "bits_per_sample": sampwidth * 8,
     }
 
 
@@ -201,10 +223,16 @@ def main() -> int:
                 continue
 
             stats = wav_stats(wav_path)
-            print(
-                f"  audio:  duration={stats['duration_s']:.2f}s  "
-                f"rms={stats['rms']:.4f}  peak={stats['peak']:.4f}"
-            )
+            if stats["rms"] is None or stats["peak"] is None:
+                print(
+                    f"  audio:  duration={stats['duration_s']:.2f}s  "
+                    f"rms=n/a  peak=n/a (unsupported {stats['bits_per_sample']}-bit WAV)"
+                )
+            else:
+                print(
+                    f"  audio:  duration={stats['duration_s']:.2f}s  "
+                    f"rms={stats['rms']:.4f}  peak={stats['peak']:.4f}"
+                )
             print(f"  stored: {clip['stored_text']}")
 
             runs: dict[str, object] = {}
