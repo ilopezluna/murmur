@@ -103,8 +103,17 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Reconstructs the authoritative `SpeakerRegistry` from persisted clusters and segments.
+    /// Reconstructs the authoritative `SpeakerRegistry` using default similarity thresholds.
     pub fn load_registry(&self) -> Result<SpeakerRegistry, DbError> {
+        self.load_registry_with_thresholds(DEFAULT_MATCH_THRESHOLD, DEFAULT_SUGGESTION_THRESHOLD)
+    }
+
+    /// Reconstructs the authoritative `SpeakerRegistry` with explicit cosine similarity thresholds.
+    pub fn load_registry_with_thresholds(
+        &self,
+        match_threshold: f32,
+        suggestion_threshold: f32,
+    ) -> Result<SpeakerRegistry, DbError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, display_name, centroid_json, sample_count FROM speakers ORDER BY rowid ASC",
         )?;
@@ -147,8 +156,8 @@ impl SqliteStore {
         Ok(SpeakerRegistry::from_state(
             clusters,
             segments,
-            DEFAULT_MATCH_THRESHOLD,
-            DEFAULT_SUGGESTION_THRESHOLD,
+            match_threshold,
+            suggestion_threshold,
         ))
     }
 

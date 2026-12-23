@@ -2,6 +2,8 @@
 
 pub mod api;
 pub mod db;
+pub mod embedder;
+pub mod fbank;
 pub mod pipeline;
 
 use std::path::PathBuf;
@@ -9,11 +11,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
-use murmur_core::speaker::Embedding;
+use murmur_core::speaker::{DEFAULT_MATCH_THRESHOLD, DEFAULT_SUGGESTION_THRESHOLD, Embedding};
 use tokio::sync::Semaphore;
 
 use crate::api::AppState;
 use crate::db::SqliteStore;
+use crate::embedder::{
+    ONNX_DEFAULT_MATCH_THRESHOLD, ONNX_DEFAULT_SUGGESTION_THRESHOLD, OnnxSpeakerEmbedder,
+};
 use crate::pipeline::{
     PipelineError, PipelineProcessor, SpeakerEmbedder, Transcriber, WhisperCliTranscriber,
     WhisperServerTranscriber, WholeClipVad, parse_allowed_languages,
@@ -43,6 +48,28 @@ impl SpeakerEmbedder for FallbackEmbedder {
             .sqrt();
         Ok(vec![rms, 1.0 - rms.min(1.0), 0.1])
     }
+}
+
+/// Selects between a real ONNX WeSpeaker model and the placeholder fallback embedder.
+enum ServerEmbedder {
+    Onnx(OnnxSpeakerEmbedder),
+    Fallback(FallbackEmbedder),
+}
+
+impl SpeakerEmbedder for ServerEmbedder {
+    fn extract_embedding(&self, pcm_16khz: &[f32]) -> Result<Embedding, PipelineError> {
+        match self {
+            ServerEmbedder::Onnx(onnx) => onnx.extract_embedding(pcm_16khz),
+            ServerEmbedder::Fallback(fb) => fb.extract_embedding(pcm_16khz),
+        }
+    }
+}
+
+fn env_f32(name: &str) -> Option<f32> {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
 }
 
 fn main() {
@@ -92,11 +119,55 @@ fn main() {
         ),
     };
 
+    let speaker_model_path = std::env::var("MURMUR_SPEAKER_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let (embedder, default_match, default_suggest) = match speaker_model_path {
+        Some(path) => {
+            eprintln!("[startup] loading ONNX speaker model from {}", path.display());
+            let onnx = OnnxSpeakerEmbedder::from_file(&path)
+                .expect("failed to load MURMUR_SPEAKER_MODEL");
+            (
+                ServerEmbedder::Onnx(onnx),
+                ONNX_DEFAULT_MATCH_THRESHOLD,
+                ONNX_DEFAULT_SUGGESTION_THRESHOLD,
+            )
+        }
+        None => {
+            eprintln!(
+                "[startup] warning: MURMUR_SPEAKER_MODEL not set; using placeholder FallbackEmbedder (all speakers will collapse into one cluster)"
+            );
+            (
+                ServerEmbedder::Fallback(FallbackEmbedder),
+                DEFAULT_MATCH_THRESHOLD,
+                DEFAULT_SUGGESTION_THRESHOLD,
+            )
+        }
+    };
+
+    let match_threshold = env_f32("MURMUR_SPEAKER_MATCH_THRESHOLD").unwrap_or(default_match);
+    let suggestion_threshold =
+        env_f32("MURMUR_SPEAKER_SUGGESTION_THRESHOLD").unwrap_or(default_suggest);
+    assert!(
+        (0.0..=1.0).contains(&match_threshold)
+            && (0.0..=1.0).contains(&suggestion_threshold)
+            && suggestion_threshold <= match_threshold,
+        "invalid speaker thresholds: match={match_threshold}, suggestion={suggestion_threshold} (expected 0.0 <= suggestion <= match <= 1.0)"
+    );
+    eprintln!(
+        "[startup] speaker thresholds: match={match_threshold:.2} suggestion={suggestion_threshold:.2}"
+    );
+
     let mut store = SqliteStore::open(data_dir.join("murmur.db")).expect("failed to open sqlite db");
     if let Err(err) = store.run_retention_cleanup(Utc::now()) {
         eprintln!("warning: startup retention cleanup failed: {err}");
     }
-    let registry = store.load_registry().expect("failed to load registry");
+    let registry = store
+        .load_registry_with_thresholds(match_threshold, suggestion_threshold)
+        .expect("failed to load registry");
 
     let state = Arc::new(AppState {
         store: Mutex::new(store),
@@ -104,7 +175,7 @@ fn main() {
         processor: Arc::new(PipelineProcessor::new(
             WholeClipVad::default(),
             transcriber,
-            FallbackEmbedder,
+            embedder,
         )),
         extraction_semaphore: Arc::new(Semaphore::new(1)),
         clips_dir: data_dir.join("clips"),

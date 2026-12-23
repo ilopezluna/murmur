@@ -105,6 +105,7 @@ impl SpeakerRegistry {
             .clusters
             .iter()
             .enumerate()
+            .filter(|(_, cluster)| cluster.centroid.len() == embedding.len())
             .map(|(idx, cluster)| (idx, cosine_similarity(&cluster.centroid, &embedding)))
             .max_by(|a, b| a.1.total_cmp(&b.1));
 
@@ -161,6 +162,7 @@ impl SpeakerRegistry {
             let best = working_clusters
                 .iter()
                 .enumerate()
+                .filter(|(_, cluster)| cluster.centroid.len() == embedding.len())
                 .map(|(idx, cluster)| (idx, cosine_similarity(&cluster.centroid, embedding)))
                 .max_by(|a, b| a.1.total_cmp(&b.1));
 
@@ -366,5 +368,19 @@ mod tests {
         reg.ingest_segment("hello", vec![1.0, 0.0]).unwrap();
         let err = reg.label_cluster("Unknown #1", "   ").unwrap_err();
         assert!(matches!(err, SpeakerError::BlankLabel));
+    }
+
+    #[test]
+    fn mismatched_embedding_dimension_starts_new_cluster_without_corrupting_legacy() {
+        let mut reg = SpeakerRegistry::new(0.55, 0.40);
+        reg.ingest_segment("legacy", vec![0.05, 0.95, 0.10]).unwrap();
+        reg.label_cluster("Unknown #1", "Legacy").unwrap();
+
+        let onnx_vec = vec![0.1_f32; 512];
+        let seg = reg.ingest_segment("onnx", onnx_vec.clone()).unwrap();
+        assert_eq!(seg.cluster_id, "Unknown #2");
+        assert_eq!(seg.suggested_name, None);
+        assert_eq!(reg.clusters()[0].centroid.len(), 3);
+        assert_eq!(reg.clusters()[1].centroid.len(), 512);
     }
 }
