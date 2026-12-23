@@ -21,8 +21,9 @@ use crate::embedder::{
     ONNX_DEFAULT_MATCH_THRESHOLD, ONNX_DEFAULT_SUGGESTION_THRESHOLD, OnnxSpeakerEmbedder,
 };
 use crate::pipeline::{
-    HttpAsrTranscriber, PipelineError, PipelineProcessor, SpeakerEmbedder, Transcriber,
-    WhisperCliTranscriber, WhisperServerTranscriber, WholeClipVad, parse_allowed_languages,
+    Diarizer, HttpAsrTranscriber, HttpDiarizer, NoopDiarizer, PipelineError, PipelineProcessor,
+    SpeakerEmbedder, Transcriber, WhisperCliTranscriber, WhisperServerTranscriber, WholeClipVad,
+    parse_allowed_languages,
 };
 
 /// Selects between the local Python ASR sidecar, persistent `whisper-server`, and per-clip `whisper-cli`.
@@ -189,14 +190,22 @@ fn main() {
         .filter(|&v| v >= 0)
         .unwrap_or(DEFAULT_CONVERSATION_GAP_SECS);
 
+    let diarize_url = std::env::var("MURMUR_DIARIZE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let diarizer: Arc<dyn Diarizer> = match diarize_url {
+        Some(url) => Arc::new(HttpDiarizer::new(url).expect("invalid MURMUR_DIARIZE_URL")),
+        None => Arc::new(NoopDiarizer),
+    };
+
     let state = Arc::new(AppState {
         store: Mutex::new(store),
         registry: Mutex::new(registry),
-        processor: Arc::new(PipelineProcessor::new(
-            WholeClipVad::default(),
-            transcriber,
-            embedder,
-        )),
+        processor: Arc::new(
+            PipelineProcessor::new(WholeClipVad::default(), transcriber, embedder)
+                .with_diarizer(diarizer),
+        ),
         extraction_semaphore: Arc::new(Semaphore::new(1)),
         clips_dir: data_dir.join("clips"),
         api_token,

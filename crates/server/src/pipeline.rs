@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -88,6 +89,186 @@ pub trait Transcriber: Send + Sync {
 /// Extracts a fixed-dimension voice embedding from a 16 kHz mono PCM speech segment.
 pub trait SpeakerEmbedder: Send + Sync {
     fn extract_embedding(&self, pcm_16khz: &[f32]) -> Result<Embedding, PipelineError>;
+}
+
+/// Minimum duration (seconds) of a diarized speaker turn to transcribe and embed.
+pub const MIN_DIARIZED_TURN_SECS: f32 = 0.5;
+
+/// Speaker turn offset within a clip produced by diarization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeakerTurn {
+    pub start_secs: f32,
+    pub end_secs: f32,
+    pub local_label: String,
+}
+
+/// Splits a 16 kHz mono PCM clip into speaker turns.
+pub trait Diarizer: Send + Sync {
+    fn diarize(&self, pcm_16khz: &[f32]) -> Result<Vec<SpeakerTurn>, PipelineError>;
+
+    /// Returns `true` when this diarizer is a pass-through whole-clip stub.
+    fn is_noop(&self) -> bool {
+        false
+    }
+}
+
+/// Default no-op diarizer returning a single turn covering the whole clip.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopDiarizer;
+
+impl Diarizer for NoopDiarizer {
+    fn diarize(&self, pcm_16khz: &[f32]) -> Result<Vec<SpeakerTurn>, PipelineError> {
+        if pcm_16khz.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![SpeakerTurn {
+            start_secs: 0.0,
+            end_secs: pcm_16khz.len() as f32 / TARGET_SAMPLE_RATE as f32,
+            local_label: "SPEAKER_00".to_string(),
+        }])
+    }
+
+    fn is_noop(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DiarizeTurnDto {
+    start: f32,
+    end: f32,
+    speaker: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DiarizeResponseDto {
+    #[serde(default)]
+    turns: Vec<DiarizeTurnDto>,
+}
+
+/// HTTP diarizer calling the local Python pyannote sidecar (`POST /diarize`).
+#[derive(Debug, Clone)]
+pub struct HttpDiarizer {
+    client: reqwest::blocking::Client,
+    endpoint: String,
+}
+
+impl HttpDiarizer {
+    pub fn new(server_url: impl AsRef<str>) -> Result<Self, PipelineError> {
+        let base = server_url.as_ref().trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err(PipelineError::Transcription(
+                "diarize sidecar URL must not be empty".to_string(),
+            ));
+        }
+        let endpoint = if base.ends_with("/diarize") {
+            base.to_string()
+        } else {
+            format!("{base}/diarize")
+        };
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|e| PipelineError::Transcription(e.to_string()))?;
+        Ok(Self { client, endpoint })
+    }
+}
+
+impl Diarizer for HttpDiarizer {
+    fn diarize(&self, pcm_16khz: &[f32]) -> Result<Vec<SpeakerTurn>, PipelineError> {
+        let wav_bytes = encode_wav_16khz_mono(pcm_16khz)?;
+        let response = self
+            .client
+            .post(&self.endpoint)
+            .header(reqwest::header::CONTENT_TYPE, "audio/wav")
+            .body(wav_bytes)
+            .send()
+            .map_err(|e| PipelineError::Transcription(format!("diarize sidecar request failed: {e}")))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().unwrap_or_default();
+            return Err(PipelineError::Transcription(format!(
+                "diarize sidecar returned {status}: {}",
+                body.trim()
+            )));
+        }
+        let parsed: DiarizeResponseDto = response
+            .json()
+            .map_err(|e| PipelineError::Transcription(format!("invalid diarize JSON: {e}")))?;
+
+        Ok(parsed
+            .turns
+            .into_iter()
+            .map(|t| SpeakerTurn {
+                start_secs: t.start,
+                end_secs: t.end,
+                local_label: t.speaker,
+            })
+            .collect())
+    }
+}
+
+/// Clamps turns to `[0, clip_duration_secs]`, assigns overlapping regions to the longer turn,
+/// and drops turns shorter than `min_turn_secs`.
+pub fn resolve_non_overlapping_turns(
+    turns: &[SpeakerTurn],
+    clip_duration_secs: f32,
+    min_turn_secs: f32,
+) -> Vec<SpeakerTurn> {
+    let mut cleaned: Vec<SpeakerTurn> = turns
+        .iter()
+        .filter_map(|t| {
+            let s = t.start_secs.clamp(0.0, clip_duration_secs);
+            let e = t.end_secs.clamp(0.0, clip_duration_secs);
+            (e > s).then(|| SpeakerTurn {
+                start_secs: s,
+                end_secs: e,
+                local_label: t.local_label.clone(),
+            })
+        })
+        .collect();
+
+    cleaned.sort_by(|a, b| {
+        a.start_secs
+            .total_cmp(&b.start_secs)
+            .then_with(|| b.end_secs.total_cmp(&a.end_secs))
+    });
+
+    let mut resolved: Vec<SpeakerTurn> = Vec::with_capacity(cleaned.len());
+    for mut turn in cleaned {
+        if let Some(prev) = resolved.last_mut()
+            && turn.start_secs < prev.end_secs
+        {
+            let prev_len = prev.end_secs - prev.start_secs;
+            let turn_len = turn.end_secs - turn.start_secs;
+            if prev_len >= turn_len {
+                // Previous turn is longer: keep overlap with previous.
+                turn.start_secs = prev.end_secs;
+            } else {
+                // Current turn is longer: trim previous turn at current start.
+                prev.end_secs = turn.start_secs;
+            }
+        }
+        if turn.end_secs > turn.start_secs {
+            resolved.push(turn);
+        }
+    }
+
+    resolved
+        .into_iter()
+        .filter(|t| (t.end_secs - t.start_secs) >= min_turn_secs)
+        .collect()
+}
+
+/// Extracted segment ready for speaker clustering and SQLite persistence.
+#[derive(Debug, Clone)]
+pub struct ExtractedSegment {
+    pub text: String,
+    pub embedding: Embedding,
+    pub start_secs: Option<f32>,
+    pub end_secs: Option<f32>,
 }
 
 /// Supported uploaded/retained clip container formats.
@@ -981,11 +1162,12 @@ impl Transcriber for HttpAsrTranscriber {
     }
 }
 
-/// Orchestrates VAD, transcription, speaker embedding extraction, and retention cleanup.
+/// Orchestrates VAD, optional diarization, transcription, speaker embedding extraction, and retention cleanup.
 pub struct PipelineProcessor<V, T, E> {
     vad: V,
     transcriber: T,
     embedder: E,
+    diarizer: Arc<dyn Diarizer>,
 }
 
 impl<V, T, E> PipelineProcessor<V, T, E>
@@ -999,7 +1181,13 @@ where
             vad,
             transcriber,
             embedder,
+            diarizer: Arc::new(NoopDiarizer),
         }
+    }
+
+    pub fn with_diarizer(mut self, diarizer: Arc<dyn Diarizer>) -> Self {
+        self.diarizer = diarizer;
+        self
     }
 
     /// Decodes an audio clip (WAV/Opus/M4A), runs VAD, and extracts `(text, embedding)` pairs without holding DB locks.
@@ -1007,7 +1195,11 @@ where
         &self,
         audio_path: &Path,
     ) -> Result<Vec<(String, Embedding)>, PipelineError> {
-        Ok(self.extract_segments_with_stats(audio_path)?.0)
+        let (segments, _) = self.extract_diarized_segments_with_stats(audio_path)?;
+        Ok(segments
+            .into_iter()
+            .map(|s| (s.text, s.embedding))
+            .collect())
     }
 
     /// Like `extract_segments`, also returning decoded `AudioStats` (duration, RMS, peak).
@@ -1015,6 +1207,21 @@ where
         &self,
         audio_path: &Path,
     ) -> Result<(Vec<(String, Embedding)>, AudioStats), PipelineError> {
+        let (segments, stats) = self.extract_diarized_segments_with_stats(audio_path)?;
+        Ok((
+            segments
+                .into_iter()
+                .map(|s| (s.text, s.embedding))
+                .collect(),
+            stats,
+        ))
+    }
+
+    /// Decodes an audio clip, runs VAD + diarization, and extracts segments with optional clip offsets.
+    pub fn extract_diarized_segments_with_stats(
+        &self,
+        audio_path: &Path,
+    ) -> Result<(Vec<ExtractedSegment>, AudioStats), PipelineError> {
         let started = Instant::now();
         let pcm = decode_audio_16khz_mono(audio_path)?;
         let stats = compute_audio_stats(&pcm);
@@ -1024,16 +1231,53 @@ where
 
         for window in windows {
             let slice = &pcm[window.start..window.end];
-            let text = self.transcriber.transcribe(slice)?;
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
+            if self.diarizer.is_noop() {
+                let text = self.transcriber.transcribe(slice)?;
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let embedding = self.embedder.extract_embedding(slice)?;
+                items.push(ExtractedSegment {
+                    text: trimmed.to_string(),
+                    embedding,
+                    start_secs: None,
+                    end_secs: None,
+                });
                 continue;
             }
-            let embedding = self.embedder.extract_embedding(slice)?;
-            items.push((trimmed.to_string(), embedding));
+
+            let window_duration = slice.len() as f32 / TARGET_SAMPLE_RATE as f32;
+            let raw_turns = self.diarizer.diarize(slice)?;
+            let turns =
+                resolve_non_overlapping_turns(&raw_turns, window_duration, MIN_DIARIZED_TURN_SECS);
+            let window_offset_secs = window.start as f32 / TARGET_SAMPLE_RATE as f32;
+
+            for turn in turns {
+                let start_idx = ((turn.start_secs * TARGET_SAMPLE_RATE as f32).round() as usize)
+                    .min(slice.len());
+                let end_idx = ((turn.end_secs * TARGET_SAMPLE_RATE as f32).round() as usize)
+                    .min(slice.len());
+                if end_idx <= start_idx {
+                    continue;
+                }
+                let turn_slice = &slice[start_idx..end_idx];
+                let text = self.transcriber.transcribe(turn_slice)?;
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let embedding = self.embedder.extract_embedding(turn_slice)?;
+                items.push(ExtractedSegment {
+                    text: trimmed.to_string(),
+                    embedding,
+                    start_secs: Some(window_offset_secs + turn.start_secs),
+                    end_secs: Some(window_offset_secs + turn.end_secs),
+                });
+            }
         }
 
-        let total_chars: usize = items.iter().map(|(t, _)| t.chars().count()).sum();
+        let total_chars: usize = items.iter().map(|s| s.text.chars().count()).sum();
         let log_transcripts = matches!(
             std::env::var("MURMUR_LOG_TRANSCRIPTS").as_deref(),
             Ok("1") | Ok("true") | Ok("TRUE")
@@ -1041,7 +1285,7 @@ where
         if log_transcripts {
             let preview: String = items
                 .first()
-                .map(|(t, _)| t.chars().take(80).collect())
+                .map(|s| s.text.chars().take(80).collect())
                 .unwrap_or_else(|| "<empty/skipped>".to_string());
             eprintln!(
                 "[pipeline] duration={:.2}s rms={:.4} peak={:.4} windows={} segments={} chars={} elapsed_ms={} preview={:?}",
@@ -1702,5 +1946,80 @@ mod tests {
         assert!(reqs[0].0.starts_with("POST /transcribe"));
         assert_eq!(reqs[0].1, "audio/wav");
         assert!(reqs[0].2, "expected RIFF/WAVE payload");
+    }
+
+    #[test]
+    fn fake_diarizer_splits_clip_into_turns_resolves_overlaps_and_drops_short_turns() {
+        struct FakeDiarizer;
+        impl Diarizer for FakeDiarizer {
+            fn diarize(&self, _pcm_16khz: &[f32]) -> Result<Vec<SpeakerTurn>, PipelineError> {
+                Ok(vec![
+                    SpeakerTurn {
+                        start_secs: 0.0,
+                        end_secs: 2.0,
+                        local_label: "SPEAKER_00".into(),
+                    },
+                    // Overlaps [1.5, 2.0] with longer first turn -> trimmed to [2.0, 3.0].
+                    SpeakerTurn {
+                        start_secs: 1.5,
+                        end_secs: 3.0,
+                        local_label: "SPEAKER_01".into(),
+                    },
+                    // Too short (< 0.5 s) -> dropped.
+                    SpeakerTurn {
+                        start_secs: 3.1,
+                        end_secs: 3.4,
+                        local_label: "SPEAKER_00".into(),
+                    },
+                ])
+            }
+        }
+
+        struct LengthTagTranscriber;
+        impl Transcriber for LengthTagTranscriber {
+            fn transcribe(&self, pcm_16khz: &[f32]) -> Result<String, PipelineError> {
+                Ok(format!("samples={}", pcm_16khz.len()))
+            }
+        }
+
+        struct MeanSignEmbedder;
+        impl SpeakerEmbedder for MeanSignEmbedder {
+            fn extract_embedding(&self, pcm_16khz: &[f32]) -> Result<Embedding, PipelineError> {
+                let mean = pcm_16khz.iter().copied().sum::<f32>() / pcm_16khz.len().max(1) as f32;
+                if mean >= 0.0 {
+                    Ok(vec![1.0, 0.0, 0.0])
+                } else {
+                    Ok(vec![0.0, 1.0, 0.0])
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav_path = dir.path().join("two_turns.wav");
+        // 4 seconds: first 2 s positive DC (+0.2), next 2 s negative DC (-0.2).
+        let mut samples = vec![0.2_f32; 2 * TARGET_SAMPLE_RATE as usize];
+        samples.extend(vec![-0.2_f32; 2 * TARGET_SAMPLE_RATE as usize]);
+        write_test_wav(&wav_path, &samples);
+
+        let processor = PipelineProcessor::new(
+            WholeClipVad::default(),
+            LengthTagTranscriber,
+            MeanSignEmbedder,
+        )
+        .with_diarizer(Arc::new(FakeDiarizer));
+
+        let (segments, _) = processor
+            .extract_diarized_segments_with_stats(&wav_path)
+            .unwrap();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].text, "samples=32000");
+        assert_eq!(segments[0].start_secs, Some(0.0));
+        assert_eq!(segments[0].end_secs, Some(2.0));
+        assert_eq!(segments[0].embedding, vec![1.0, 0.0, 0.0]);
+
+        assert_eq!(segments[1].text, "samples=16000");
+        assert_eq!(segments[1].start_secs, Some(2.0));
+        assert_eq!(segments[1].end_secs, Some(3.0));
+        assert_eq!(segments[1].embedding, vec![0.0, 1.0, 0.0]);
     }
 }

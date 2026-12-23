@@ -44,13 +44,26 @@ class StubEngine:
         }
 
 
+class StubDiarizer:
+    def diarize_wav(self, wav_bytes: bytes) -> dict[str, object]:
+        return {
+            "turns": [
+                {"start": 0.0, "end": 1.2, "speaker": "SPEAKER_00"},
+                {"start": 1.3, "end": 2.5, "speaker": "SPEAKER_01"},
+            ]
+        }
+
+
 class AsrSidecarTest(unittest.TestCase):
     def test_default_model_is_large_v3_turbo(self) -> None:
         self.assertEqual(asr_server.DEFAULT_ASR_MODEL, "Systran/faster-whisper-large-v3-turbo")
 
     def test_health_and_transcribe_over_http(self) -> None:
         engine = StubEngine()
-        server = ThreadingHTTPServer(("127.0.0.1", 0), asr_server.make_stdlib_handler(engine))
+        diarizer = StubDiarizer()
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), asr_server.make_stdlib_handler(engine, diarizer=diarizer)
+        )
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -75,6 +88,20 @@ class AsrSidecarTest(unittest.TestCase):
             self.assertAlmostEqual(body["language_probability"], 0.93)
             self.assertEqual(len(body["segments"]), 1)
             self.assertEqual(engine.calls, [(len(wav), "ca", None)])
+
+            # POST /diarize returns speaker turns for valid WAV.
+            diarize_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/diarize",
+                data=wav,
+                headers={"Content-Type": "audio/wav"},
+                method="POST",
+            )
+            with urllib.request.urlopen(diarize_req) as resp:
+                self.assertEqual(resp.status, 200)
+                diarized = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(len(diarized["turns"]), 2)
+            self.assertEqual(diarized["turns"][0]["speaker"], "SPEAKER_00")
+            self.assertEqual(diarized["turns"][1]["speaker"], "SPEAKER_01")
 
             # Non-WAV and truncated WAV headers must both return 400.
             for bad_payload in (b"not-a-wav", b"RIFF"):

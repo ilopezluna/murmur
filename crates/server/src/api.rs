@@ -282,10 +282,11 @@ where
         .map_err(|_| ApiError::Internal("extraction semaphore closed".to_string()))?;
     let processor = state.processor.clone();
     let temp_path = temp_file.path().to_path_buf();
-    let (items, audio_stats) =
-        tokio::task::spawn_blocking(move || processor.extract_segments_with_stats(&temp_path))
-            .await
-            .map_err(|e| ApiError::Internal(format!("pipeline worker panicked: {e}")))??;
+    let (extracted, audio_stats) = tokio::task::spawn_blocking(move || {
+        processor.extract_diarized_segments_with_stats(&temp_path)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("pipeline worker panicked: {e}")))??;
     drop(_permit);
 
     if capture_meta.duration_ms.is_none() {
@@ -296,13 +297,22 @@ where
         capture_meta.mean_rms = Some(audio_stats.rms as f64);
     }
 
-    if items.is_empty() {
+    if extracted.is_empty() {
         eprintln!(
             "[api] POST /api/clips clip_id={clip_id} bytes={} segments=0 (discarded)",
             body.len()
         );
         return Ok((StatusCode::CREATED, Json(Vec::new())));
     }
+
+    let items: Vec<(String, murmur_core::speaker::Embedding)> = extracted
+        .iter()
+        .map(|s| (s.text.clone(), s.embedding.clone()))
+        .collect();
+    let offsets: Vec<(Option<f32>, Option<f32>)> = extracted
+        .iter()
+        .map(|s| (s.start_secs, s.end_secs))
+        .collect();
 
     let mut store = state
         .store
@@ -337,11 +347,12 @@ where
     };
     let clip_tuple = clip_meta.as_ref().map(|(id, p)| (*id, p.as_str()));
 
-    let segments = match store.record_clip_batch_with_meta(
+    let segments = match store.record_clip_batch_with_meta_and_offsets(
         &mut registry,
         Some(&clip_id),
         clip_tuple,
         &items,
+        &offsets,
         recorded_at,
         &capture_meta,
     ) {
@@ -360,10 +371,12 @@ where
 
     let entries: Vec<TimelineEntry> = segments
         .into_iter()
-        .map(|seg| {
+        .enumerate()
+        .map(|(idx, seg)| {
             let (label, _) = registry
                 .segment_attribution(seg.id)
                 .unwrap_or((&seg.cluster_id, None));
+            let (start_secs, end_secs) = offsets.get(idx).copied().unwrap_or((None, None));
             TimelineEntry {
                 id: seg.id,
                 cluster_id: seg.cluster_id.clone(),
@@ -373,6 +386,8 @@ where
                 recorded_at: recorded_at.to_rfc3339_opts(SecondsFormat::Millis, true),
                 captured_at: captured_at_str.clone(),
                 clip_id: keep_audio.then(|| clip_id.clone()),
+                start_secs,
+                end_secs,
             }
         })
         .collect();
