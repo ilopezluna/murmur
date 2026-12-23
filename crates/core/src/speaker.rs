@@ -150,11 +150,10 @@ impl SpeakerRegistry {
     pub fn plan_batch(&self, items: &[(String, Embedding)]) -> Result<PlannedBatch, SpeakerError> {
         let mut working_clusters = self.clusters.clone();
         let mut next_unknown = self.next_unknown_index;
-        let mut next_seg_id = self.segments.len() + 1;
         let mut touched_ids = Vec::new();
         let mut segments = Vec::with_capacity(items.len());
 
-        for (text, embedding) in items {
+        for (next_seg_id, (text, embedding)) in (self.segments.len() + 1..).zip(items.iter()) {
             if embedding.is_empty() {
                 return Err(SpeakerError::EmptyEmbedding);
             }
@@ -207,7 +206,6 @@ impl SpeakerRegistry {
                 cluster_id,
                 suggested_name,
             });
-            next_seg_id += 1;
         }
 
         let touched_clusters = working_clusters
