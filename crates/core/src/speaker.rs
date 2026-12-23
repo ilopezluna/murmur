@@ -16,7 +16,9 @@ pub type Embedding = Vec<f32>;
 pub enum SpeakerError {
     #[error("embedding cannot be empty")]
     EmptyEmbedding,
-    #[error("embedding dimension {actual} does not match stored dimension {expected}; the speaker model changed")]
+    #[error(
+        "embedding dimension {actual} does not match stored dimension {expected}; the speaker model changed"
+    )]
     DimensionMismatch { actual: usize, expected: usize },
     #[error("speaker label cannot be blank")]
     BlankLabel,
@@ -28,7 +30,10 @@ fn check_embedding_dimension(
     clusters: &[SpeakerCluster],
     embedding: &[f32],
 ) -> Result<(), SpeakerError> {
-    if let Some(mismatched) = clusters.iter().find(|c| c.centroid.len() != embedding.len()) {
+    if let Some(mismatched) = clusters
+        .iter()
+        .find(|c| c.centroid.len() != embedding.len())
+    {
         return Err(SpeakerError::DimensionMismatch {
             actual: embedding.len(),
             expected: mismatched.centroid.len(),
@@ -386,7 +391,8 @@ mod tests {
     #[test]
     fn mismatched_embedding_dimension_returns_error_without_mutating_registry() {
         let mut reg = SpeakerRegistry::new(0.55, 0.40);
-        reg.ingest_segment("legacy", vec![0.05, 0.95, 0.10]).unwrap();
+        reg.ingest_segment("legacy", vec![0.05, 0.95, 0.10])
+            .unwrap();
         reg.label_cluster("Unknown #1", "Legacy").unwrap();
 
         let onnx_vec = vec![0.1_f32; 512];

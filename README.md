@@ -29,16 +29,22 @@ brew install whisper-cpp ffmpeg
 mkdir -p models
 curl -L -o models/ggml-large-v3-turbo.bin \
   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
+curl -L -o models/wespeaker_en_voxceleb_CAM++.onnx \
+  https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus/resolve/main/voxceleb_CAM%2B%2B.onnx
 
 MURMUR_API_TOKEN=change-me-secret \
 MURMUR_DATA_DIR=./data \
 MURMUR_WHISPER_MODEL=./models/ggml-large-v3-turbo.bin \
+MURMUR_SPEAKER_MODEL=./models/wespeaker_en_voxceleb_CAM++.onnx \
   cargo run -p murmur-server
 ```
 
+Required:
+- `MURMUR_API_TOKEN`: bearer token protecting all `/api/*` endpoints.
+- `MURMUR_SPEAKER_MODEL=./models/wespeaker_en_voxceleb_CAM++.onnx`: required path to a local ONNX speaker embedding model (download `wespeaker_en_voxceleb_CAM++.onnx` from `https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus/resolve/main/voxceleb_CAM%2B%2B.onnx`). The server refuses to start if unset or if the file does not exist.
+
 Optional:
-- `MURMUR_SPEAKER_MODEL=./models/wespeaker_en_voxceleb_CAM++.onnx`: enables local ONNX speaker embeddings (download from `https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus/resolve/main/voxceleb_CAM%2B%2B.onnx`). Without it, a placeholder embedder is used and all speakers collapse into `Unknown #1`.
-- `MURMUR_SPEAKER_MATCH_THRESHOLD` / `MURMUR_SPEAKER_SUGGESTION_THRESHOLD`: override cosine-similarity thresholds (default `0.55` / `0.40` with ONNX speaker model).
+- `MURMUR_SPEAKER_MATCH_THRESHOLD` / `MURMUR_SPEAKER_SUGGESTION_THRESHOLD`: override cosine-similarity thresholds (default `0.55` / `0.40`).
 - `MURMUR_ASR_URL=http://127.0.0.1:8090`: sends clips to the local Python `faster-whisper` ASR sidecar (takes priority over `MURMUR_WHISPER_SERVER_URL` and `MURMUR_WHISPER_MODEL`; when unset, the existing `whisper-server` / `whisper-cli` paths remain active).
 - `MURMUR_WHISPER_SERVER_URL=http://127.0.0.1:8080`: sends clips to a persistent `whisper-server` daemon (keeps the model loaded in RAM/Metal for sub-second transcription instead of reloading `whisper-cli` per clip). Start it with `whisper-server -m ./models/ggml-large-v3-turbo.bin --port 8080 -bs 5`.
 
