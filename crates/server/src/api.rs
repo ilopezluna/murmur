@@ -282,8 +282,9 @@ where
         .map_err(|_| ApiError::Internal("extraction semaphore closed".to_string()))?;
     let processor = state.processor.clone();
     let temp_path = temp_file.path().to_path_buf();
+    let clip_time = capture_meta.captured_at.unwrap_or(recorded_at);
     let (extracted, audio_stats) = tokio::task::spawn_blocking(move || {
-        processor.extract_diarized_segments_with_stats(&temp_path)
+        processor.extract_diarized_segments_with_stats_at(&temp_path, clip_time)
     })
     .await
     .map_err(|e| ApiError::Internal(format!("pipeline worker panicked: {e}")))??;

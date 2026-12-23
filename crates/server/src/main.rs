@@ -53,6 +53,20 @@ impl Transcriber for ServerTranscriber {
             ServerTranscriber::Http(http) => http.transcribe_with_language(pcm_16khz),
         }
     }
+
+    fn transcribe_with_language_at(
+        &self,
+        pcm_16khz: &[f32],
+        clip_time: chrono::DateTime<Utc>,
+    ) -> Result<(String, Option<String>), PipelineError> {
+        match self {
+            ServerTranscriber::AsrSidecar(asr) => {
+                asr.transcribe_with_language_at(pcm_16khz, clip_time)
+            }
+            ServerTranscriber::Cli(cli) => cli.transcribe_with_language_at(pcm_16khz, clip_time),
+            ServerTranscriber::Http(http) => http.transcribe_with_language_at(pcm_16khz, clip_time),
+        }
+    }
 }
 
 /// Placeholder deterministic embedder until an ONNX Wespeaker model is configured.

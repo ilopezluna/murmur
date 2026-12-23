@@ -93,6 +93,15 @@ pub trait Transcriber: Send + Sync {
     ) -> Result<(String, Option<String>), PipelineError> {
         Ok((self.transcribe(pcm_16khz)?, None))
     }
+
+    /// Transcribes using the clip's capture timestamp for conversation-level language history.
+    fn transcribe_with_language_at(
+        &self,
+        pcm_16khz: &[f32],
+        _clip_time: DateTime<Utc>,
+    ) -> Result<(String, Option<String>), PipelineError> {
+        self.transcribe_with_language(pcm_16khz)
+    }
 }
 
 /// Extracts a fixed-dimension voice embedding from a 16 kHz mono PCM speech segment.
@@ -1164,11 +1173,18 @@ impl Transcriber for HttpAsrTranscriber {
         &self,
         pcm_16khz: &[f32],
     ) -> Result<(String, Option<String>), PipelineError> {
+        self.transcribe_with_language_at(pcm_16khz, Utc::now())
+    }
+
+    fn transcribe_with_language_at(
+        &self,
+        pcm_16khz: &[f32],
+        clip_time: DateTime<Utc>,
+    ) -> Result<(String, Option<String>), PipelineError> {
         let started = Instant::now();
         let wav_bytes = encode_wav_16khz_mono(pcm_16khz)?;
         let policy = self.language_policy();
         let duration_secs = pcm_16khz.len() as f32 / TARGET_SAMPLE_RATE as f32;
-        let now = Utc::now();
         let prev = self.last_language.lock().ok().and_then(|g| g.clone());
 
         if let [only_lang] = policy.allowed.as_slice() {
@@ -1184,9 +1200,16 @@ impl Transcriber for HttpAsrTranscriber {
 
         // Short clip: skip auto-detection and force inherited or primary language directly.
         if duration_secs < policy.min_secs {
-            let decision = decide_language(&policy, duration_secs, None, None, prev.as_ref(), now);
+            let decision =
+                decide_language(&policy, duration_secs, None, None, prev.as_ref(), clip_time);
             let resp = self.post_transcribe(&wav_bytes, Some(&decision.language))?;
             let text = resp.text.trim().to_string();
+            if let Ok(mut guard) = self.last_language.lock() {
+                *guard = Some(PreviousLanguage {
+                    language: decision.language.clone(),
+                    at: clip_time,
+                });
+            }
             eprintln!(
                 "[asr-sidecar] short={duration_secs:.2}s lang={} ({:?}) elapsed_ms={} chars={}",
                 decision.language,
@@ -1210,7 +1233,7 @@ impl Transcriber for HttpAsrTranscriber {
             detected.as_deref(),
             prob,
             prev.as_ref(),
-            now,
+            clip_time,
         );
 
         let final_text = if detected.as_deref() != Some(decision.language.as_str()) {
@@ -1223,7 +1246,7 @@ impl Transcriber for HttpAsrTranscriber {
         if let Ok(mut guard) = self.last_language.lock() {
             *guard = Some(PreviousLanguage {
                 language: decision.language.clone(),
-                at: now,
+                at: clip_time,
             });
         }
 
@@ -1300,6 +1323,15 @@ where
         &self,
         audio_path: &Path,
     ) -> Result<(Vec<ExtractedSegment>, AudioStats), PipelineError> {
+        self.extract_diarized_segments_with_stats_at(audio_path, Utc::now())
+    }
+
+    /// Like `extract_diarized_segments_with_stats`, passing the clip's capture timestamp for language history.
+    pub fn extract_diarized_segments_with_stats_at(
+        &self,
+        audio_path: &Path,
+        clip_time: DateTime<Utc>,
+    ) -> Result<(Vec<ExtractedSegment>, AudioStats), PipelineError> {
         let started = Instant::now();
         let pcm = decode_audio_16khz_mono(audio_path)?;
         let stats = compute_audio_stats(&pcm);
@@ -1310,7 +1342,8 @@ where
         for window in windows {
             let slice = &pcm[window.start..window.end];
             if self.diarizer.is_noop() {
-                let (text, language) = self.transcriber.transcribe_with_language(slice)?;
+                let (text, language) =
+                    self.transcriber.transcribe_with_language_at(slice, clip_time)?;
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -1341,7 +1374,9 @@ where
                     continue;
                 }
                 let turn_slice = &slice[start_idx..end_idx];
-                let (text, language) = self.transcriber.transcribe_with_language(turn_slice)?;
+                let (text, language) = self
+                    .transcriber
+                    .transcribe_with_language_at(turn_slice, clip_time)?;
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
                     continue;

@@ -140,15 +140,12 @@ class FasterWhisperEngine:
         out_lang = forced_lang or (
             str(info.language).lower() if getattr(info, "language", None) else None
         )
-        out_prob = (
-            renorm_prob
-            if renorm_prob is not None
-            else (
-                round(float(info.language_probability), 4)
-                if getattr(info, "language_probability", None) is not None
-                else None
-            )
-        )
+        if renorm_prob is not None:
+            out_prob = renorm_prob
+        elif getattr(info, "language_probability", None) is not None:
+            out_prob = round(float(info.language_probability), 4)
+        else:
+            out_prob = None
         return {
             "text": full_text,
             "language": out_lang,
