@@ -24,6 +24,29 @@ data class TimelineEntry(
     val recordedAt: String,
 )
 
+data class ConversationParticipantDto(
+    val clusterId: String,
+    val speakerLabel: String,
+)
+
+data class ConversationSegmentDto(
+    val id: Int,
+    val clusterId: String,
+    val speakerLabel: String,
+    val suggestedName: String?,
+    val text: String,
+    val capturedAt: String,
+    val durationMs: Long,
+    val clipId: String?,
+)
+
+data class ConversationDto(
+    val startedAt: String,
+    val endedAt: String,
+    val participants: List<ConversationParticipantDto>,
+    val segments: List<ConversationSegmentDto>,
+)
+
 data class TimelinePage(
     val entries: List<TimelineEntry>,
     val page: Int,
@@ -163,6 +186,95 @@ class MurmurApiClient(
         }
     }
 
+    suspend fun fetchConversations(
+        baseUrl: String,
+        token: String,
+        date: String,
+        tzOffsetMinutes: Int,
+    ): Result<List<ConversationDto>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val safeBase = normalizeSecureBaseUrl(baseUrl)
+                val url = buildConversationsUrl(safeBase, date, tzOffsetMinutes)
+                val request = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer ${token.trim()}")
+                    .get()
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    check(response.isSuccessful) { "conversations fetch failed (${response.code})" }
+                    val array = JSONArray(response.body?.string().orEmpty())
+                    List(array.length()) { idx ->
+                        val item = array.getJSONObject(idx)
+                        val partsJson = item.optJSONArray("participants") ?: JSONArray()
+                        val participants = List(partsJson.length()) { pIdx ->
+                            val p = partsJson.getJSONObject(pIdx)
+                            ConversationParticipantDto(
+                                clusterId = p.getString("cluster_id"),
+                                speakerLabel = p.getString("speaker_label"),
+                            )
+                        }
+                        val segsJson = item.optJSONArray("segments") ?: JSONArray()
+                        val segments = List(segsJson.length()) { sIdx ->
+                            val s = segsJson.getJSONObject(sIdx)
+                            ConversationSegmentDto(
+                                id = s.getInt("id"),
+                                clusterId = s.getString("cluster_id"),
+                                speakerLabel = s.getString("speaker_label"),
+                                suggestedName = s.optString("suggested_name")
+                                    .takeIf { it.isNotBlank() && it != "null" },
+                                text = s.getString("text"),
+                                capturedAt = s.getString("captured_at"),
+                                durationMs = s.optLong("duration_ms", 0L),
+                                clipId = s.optString("clip_id")
+                                    .takeIf { it.isNotBlank() && it != "null" },
+                            )
+                        }
+                        ConversationDto(
+                            startedAt = item.getString("started_at"),
+                            endedAt = item.getString("ended_at"),
+                            participants = participants,
+                            segments = segments,
+                        )
+                    }
+                }
+            }
+        }
+
+    suspend fun downloadClipAudio(
+        baseUrl: String,
+        token: String,
+        clipId: String,
+        cacheDir: File,
+    ): Result<File> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val safeBase = normalizeSecureBaseUrl(baseUrl)
+                val encodedClip = java.net.URLEncoder.encode(clipId, "UTF-8").replace("+", "%20")
+                val request = Request.Builder()
+                    .url("$safeBase/api/clips/$encodedClip/audio")
+                    .header("Authorization", "Bearer ${token.trim()}")
+                    .get()
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    check(response.isSuccessful) { "audio fetch failed (${response.code})" }
+                    val contentType = response.header("Content-Type").orEmpty().lowercase()
+                    val ext = when {
+                        contentType.contains("ogg") || contentType.contains("opus") -> "opus"
+                        contentType.contains("mp4") || contentType.contains("m4a") -> "m4a"
+                        else -> "wav"
+                    }
+                    val safeName = clipId.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    val outFile = File(cacheDir, "playback_$safeName.$ext")
+                    val bytes = response.body?.bytes() ?: error("empty audio response")
+                    outFile.writeBytes(bytes)
+                    outFile
+                }
+            }
+        }
+
     suspend fun labelSpeaker(baseUrl: String, token: String, clusterId: String, name: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -249,6 +361,16 @@ class MurmurApiClient(
                 offset = safePage * safePageSize,
             )
         }
+
+        internal fun buildConversationsUrl(
+            baseUrl: String,
+            date: String,
+            tzOffsetMinutes: Int,
+        ): String = "$baseUrl/api/conversations".toHttpUrl().newBuilder()
+            .addQueryParameter("date", date.trim())
+            .addQueryParameter("tz_offset_minutes", tzOffsetMinutes.toString())
+            .build()
+            .toString()
 
         internal fun buildTimelineUrl(
             baseUrl: String,
