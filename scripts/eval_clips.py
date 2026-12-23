@@ -31,6 +31,38 @@ import wave
 from pathlib import Path
 
 DETECTED_LANG_RE = re.compile(r"auto-detected language:\s*([a-zA-Z0-9_-]+)(?:\s*\(p\s*=\s*([0-9.]+)\))?")
+WORD_TOKEN_RE = re.compile(r"[^\wÀ-ÿ']+", re.UNICODE)
+
+
+def normalize_words(text: str) -> list[str]:
+    cleaned = WORD_TOKEN_RE.sub(" ", text.lower()).strip()
+    return [w for w in cleaned.split() if w]
+
+
+def word_error_rate(reference: str, hypothesis: str) -> float:
+    ref = normalize_words(reference)
+    hyp = normalize_words(hypothesis)
+    if not ref:
+        return 0.0 if not hyp else 1.0
+    prev = list(range(len(hyp) + 1))
+    for i, r in enumerate(ref, start=1):
+        curr = [i] + [0] * len(hyp)
+        for j, h in enumerate(hyp, start=1):
+            cost = 0 if r == h else 1
+            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+        prev = curr
+    return prev[-1] / len(ref)
+
+
+def load_golden_clips(golden_path: Path, limit: int) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    with golden_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            records.append(json.loads(line))
+    return records[:limit]
 
 
 def wav_stats(path: Path) -> dict[str, object]:
@@ -174,6 +206,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate stored murmur audio clips with Whisper.")
     parser.add_argument("--db", type=Path, default=Path("./data/murmur.db"), help="Path to murmur.db")
     parser.add_argument(
+        "--golden",
+        type=Path,
+        default=None,
+        help="Optional golden_set.jsonl (from review_ui.py) to evaluate and compute WER",
+    )
+    parser.add_argument(
         "--model",
         type=Path,
         default=Path("./models/ggml-large-v3.bin"),
@@ -196,9 +234,17 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=None, help="Optional JSONL output report path")
     args = parser.parse_args()
 
-    if not args.db.exists():
-        print(f"error: database not found at {args.db}", file=sys.stderr)
-        return 1
+    if args.golden is not None:
+        if not args.golden.exists():
+            print(f"error: golden set not found at {args.golden}", file=sys.stderr)
+            return 1
+        clips = load_golden_clips(args.golden, args.limit)
+    else:
+        if not args.db.exists():
+            print(f"error: database not found at {args.db}", file=sys.stderr)
+            return 1
+        clips = load_recent_clips(args.db, args.limit)
+
     if not args.only_stats and not args.model.exists():
         print(
             f"error: model not found at {args.model} (pass --model or use --only-stats)",
@@ -207,10 +253,13 @@ def main() -> int:
         return 1
 
     langs = [l.strip() for l in args.langs.split(",") if l.strip()]
-    clips = load_recent_clips(args.db, args.limit)
     if not clips:
-        print("No retained audio clips found in database.")
+        print("No retained audio clips found.")
         return 0
+
+    wer_totals: dict[str, list[float]] = {lang: [] for lang in langs}
+    noise_false_positives: dict[str, int] = {lang: 0 for lang in langs}
+    noise_total = 0
 
     out_file = args.out.open("w", encoding="utf-8") if args.out else None
     try:
@@ -234,6 +283,12 @@ def main() -> int:
                     f"rms={stats['rms']:.4f}  peak={stats['peak']:.4f}"
                 )
             print(f"  stored: {clip['stored_text']}")
+            expected_text = clip.get("expected_text")
+            verdict = clip.get("verdict")
+            if verdict:
+                print(f"  golden: [{verdict}] {expected_text or '<silence/noise>'}")
+            if verdict == "noise":
+                noise_total += 1
 
             runs: dict[str, object] = {}
             if not args.only_stats:
@@ -246,16 +301,27 @@ def main() -> int:
                         args.beam_size,
                         args.prompt,
                     )
-                    runs[lang] = res
                     if "error" in res:
+                        runs[lang] = res
                         print(f"  {lang:>6}: ERROR ({res['error']})")
                     else:
+                        wer_str = ""
+                        if verdict in {"good", "bad"} and isinstance(expected_text, str):
+                            wer = word_error_rate(expected_text, str(res["text"]))
+                            res["wer"] = round(wer, 4)
+                            wer_totals[lang].append(wer)
+                            wer_str = f" [WER={wer * 100:.1f}%]"
+                        elif verdict == "noise":
+                            if normalize_words(str(res["text"])):
+                                noise_false_positives[lang] += 1
+                                wer_str = " [HALLUCINATION]"
+                        runs[lang] = res
                         det = res.get("detected_language")
                         prob = res.get("detected_prob")
                         det_str = f" [det={det} p={prob:.2f}]" if det and prob is not None else (
                             f" [det={det}]" if det else ""
                         )
-                        print(f"  {lang:>6}{det_str} ({res['elapsed_ms']}ms): {res['text']}")
+                        print(f"  {lang:>6}{det_str}{wer_str} ({res['elapsed_ms']}ms): {res['text']}")
 
             if out_file is not None:
                 record = {**clip, "audio": stats, "runs": runs}
@@ -263,6 +329,18 @@ def main() -> int:
     finally:
         if out_file is not None:
             out_file.close()
+
+    if args.golden is not None and not args.only_stats:
+        print("\n=== Golden Set Summary ===")
+        for lang in langs:
+            scores = wer_totals[lang]
+            avg_wer = (sum(scores) / len(scores) * 100.0) if scores else 0.0
+            noise_msg = (
+                f", noise hallucinations={noise_false_positives[lang]}/{noise_total}"
+                if noise_total
+                else ""
+            )
+            print(f"  {lang:>6}: avg WER={avg_wer:.1f}% (n={len(scores)}){noise_msg}")
 
     if args.out:
         print(f"\nWrote JSONL report to {args.out}")

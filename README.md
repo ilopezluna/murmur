@@ -52,6 +52,18 @@ python3 scripts/eval_clips.py --db ./data/murmur.db --model ./models/ggml-large-
 
 Pass `--only-stats` to inspect clip durations, RMS/peak levels, and stored transcripts without running Whisper.
 
+To listen to clips in your browser and label them (good / bad with corrected text / noise) into a reusable golden set (`./data/golden_set.jsonl`):
+
+```sh
+python3 scripts/review_ui.py --db ./data/murmur.db --golden ./data/golden_set.jsonl --port 8788
+```
+
+Then benchmark any Whisper model against your golden set with automatic WER scoring:
+
+```sh
+python3 scripts/eval_clips.py --golden ./data/golden_set.jsonl --model ./models/ggml-large-v3.bin --langs auto,ca,es
+```
+
 The server listens on `0.0.0.0:8787`. Expose it over HTTPS (for example, `tailscale serve 8787`) so the bearer token is never sent in cleartext.
 
 ### 2. Android Client
