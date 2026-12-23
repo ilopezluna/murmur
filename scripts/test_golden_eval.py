@@ -139,6 +139,11 @@ class ReviewUiBlindModeTest(unittest.TestCase):
             self.assertEqual(saved["expected_lang"], "mixed")
             self.assertEqual(saved["condition"], "overlap")
             self.assertEqual(saved["expected_text"], "bon dia a tothom")
+            self.assertNotIn("stored_text", saved)
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/clips?filter=all") as resp:
+                after = json.loads(resp.read().decode("utf-8"))
+            self.assertNotIn("stored_text", after["clips"][0]["review"])
 
             lines = [json.loads(l) for l in self.golden_path.read_text(encoding="utf-8").splitlines() if l.strip()]
             self.assertEqual(len(lines), 1)
@@ -161,7 +166,7 @@ class ReviewUiBlindModeTest(unittest.TestCase):
                     "clip_id": "clip-1",
                     "verdict": "noise",
                     "expected_text": "",
-                    "expected_lang": "",
+                    "expected_lang": "ca",
                     "condition": "noisy",
                 },
             )

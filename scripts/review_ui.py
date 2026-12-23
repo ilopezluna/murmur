@@ -443,7 +443,7 @@ HTML_PAGE = """<!doctype html>
           ? "Escriu exactament el que escoltes..."
           : "Escriu aquí la transcripció correcta (si falla)...";
         textarea.value = draft?.text ?? (
-          clip.review
+          clip.review && (!BLIND_MODE || clip.review.blind)
             ? (clip.review.expected_text ?? "")
             : (BLIND_MODE ? "" : clip.stored_text)
         );
@@ -669,6 +669,8 @@ def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path, port: int, 
                     if matches and len(enriched) < limit:
                         if blind:
                             clip["stored_text"] = ""
+                            if review is not None:
+                                review = {k: v for k, v in review.items() if k != "stored_text"}
                         clip["audio"] = wav_stats(wav_path)
                         clip["review"] = review
                         enriched.append(clip)
@@ -748,10 +750,7 @@ def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path, port: int, 
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid condition"})
                 return
             if verdict == "noise":
-                expected_lang = expected_lang or "none"
-                if expected_lang not in VALID_LANGS:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid expected_lang"})
-                    return
+                expected_lang = "none"
             else:
                 if expected_lang not in REQUIRED_SPEECH_LANGS:
                     self._send_json(
@@ -786,7 +785,8 @@ def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path, port: int, 
                 record["condition"] = condition
 
             saved = golden.upsert(record)
-            self._send_json(HTTPStatus.OK, saved)
+            resp_body = {k: v for k, v in saved.items() if k != "stored_text"} if blind else saved
+            self._send_json(HTTPStatus.OK, resp_body)
 
     return ReviewHandler
 
