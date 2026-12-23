@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "audio": {
+    "duration_secs": 2.5,
+    "rms": 0.125,
+    "peak": 0.5
+  },
+  "is_speech": true,
+  "turns": [
+    {
+      "start_secs": 0.0,
+      "end_secs": 1.25,
+      "speaker_local": "SPEAKER_00",
+      "text": "The quick brown fox jumps over the lazy dog.",
+      "language": "en",
+      "language_probability": 0.875,
+      "embedding": [0.5, 0.25, -0.5]
+    },
+    {
+      "start_secs": 1.25,
+      "end_secs": 2.5,
+      "speaker_local": "SPEAKER_01",
+      "text": "A synthetic second turn for contract testing.",
+      "language": "en",
+      "language_probability": null,
+      "embedding": [-0.25, 0.5, 0.75]
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+name: Android Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+
+jobs:
+  release:
+    name: Build & publish Android release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: Restore persistent debug keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            mkdir -p "$HOME/.android"
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$HOME/.android/debug.keystore"
+          fi
+      - name: Build and test debug APK
+        working-directory: android
+        run: gradle testDebugUnitTest assembleDebug -PversionCode=${{ github.run_number }}
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TAG="android-${{ github.run_number }}-${SHORT_SHA}"
+          gh release create "$TAG" android/app/build/outputs/apk/debug/app-debug.apk \
+            --target "$GITHUB_SHA" \
+            --prerelease \
+            --title "$TAG" \
+            --generate-notes
