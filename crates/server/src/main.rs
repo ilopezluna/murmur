@@ -234,6 +234,7 @@ fn main() {
                     endpoint.as_deref(),
                     &region,
                     &prefix,
+                    clips_dir.clone(),
                     runtime.handle().clone(),
                 )
                 .expect("failed to configure S3 audio storage"),
@@ -288,13 +289,46 @@ fn main() {
                 interval.tick().await;
                 let state_for_blocking = cleanup_state.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(mut guard) = state_for_blocking.store.lock()
-                        && let Err(err) = guard.run_retention_cleanup_with_store(
-                            Utc::now(),
-                            state_for_blocking.audio_store.as_ref(),
-                        )
+                    // 1. Collect & mark deletion targets under a short DB lock.
+                    let targets = {
+                        let Ok(mut guard) = state_for_blocking.store.lock() else {
+                            return;
+                        };
+                        let mut list = guard.list_pending_deletions().unwrap_or_default();
+                        if let (Ok(policy), Ok(clips)) =
+                            (guard.retention_policy(), guard.list_clips())
+                        {
+                            let eval = policy.evaluate(&clips, Utc::now());
+                            if !eval.expired_ids.is_empty()
+                                && let Ok(marked) =
+                                    guard.mark_clips_for_deletion(&eval.expired_ids)
+                            {
+                                list.extend(marked);
+                            }
+                        }
+                        list
+                    };
+
+                    // 2. Delete from AudioStore without holding the DB lock.
+                    let mut confirmed = Vec::new();
+                    for (id, key) in targets {
+                        match state_for_blocking.audio_store.delete(&id, Some(&key)) {
+                            Ok(()) => confirmed.push(id),
+                            Err(err) => {
+                                eprintln!("warning: failed to remove expired clip {id}: {err}");
+                            }
+                        }
+                    }
+
+                    // 3. Reacquire DB lock briefly to remove confirmed rows.
+                    if !confirmed.is_empty()
+                        && let Ok(guard) = state_for_blocking.store.lock()
                     {
-                        eprintln!("warning: periodic retention cleanup failed: {err}");
+                        for id in confirmed {
+                            if let Err(err) = guard.confirm_clip_deleted(&id) {
+                                eprintln!("warning: failed to confirm deletion of {id}: {err}");
+                            }
+                        }
                     }
                 })
                 .await;

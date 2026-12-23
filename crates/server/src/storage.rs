@@ -127,19 +127,26 @@ impl AudioStore for LocalDiskStore {
 }
 
 /// S3-compatible object storage (AWS S3, Cloudflare R2, MinIO) via `rust-s3`.
+///
+/// S3 object keys are stored with an `s3://` prefix so legacy local disk paths saved
+/// before enabling S3 continue to read and expire via `LocalDiskStore`.
 pub struct S3Store {
     bucket: Box<Bucket>,
     prefix: String,
+    local_fallback: LocalDiskStore,
     rt: tokio::runtime::Handle,
 }
 
 impl S3Store {
+    const KEY_SCHEME: &'static str = "s3://";
+
     /// Builds an `S3Store` from environment variables (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`).
     pub fn from_env(
         bucket_name: &str,
         endpoint: Option<&str>,
         region_name: &str,
         prefix: &str,
+        local_clips_dir: PathBuf,
         rt: tokio::runtime::Handle,
     ) -> Result<Self, StorageError> {
         let region = match endpoint.map(str::trim).filter(|s| !s.is_empty()) {
@@ -161,6 +168,7 @@ impl S3Store {
         Ok(Self {
             bucket,
             prefix: prefix.trim_matches('/').to_string(),
+            local_fallback: LocalDiskStore::new(local_clips_dir),
             rt,
         })
     }
@@ -188,15 +196,17 @@ impl AudioStore for S3Store {
                 resp.status_code()
             )));
         }
-        Ok(key)
+        Ok(format!("{}{key}", Self::KEY_SCHEME))
     }
 
     fn get(&self, clip_id: &str, stored_key: Option<&str>) -> Result<StoredAudio, StorageError> {
-        let key = stored_key
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| self.object_key(clip_id, "opus"));
+        let key = match stored_key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => match raw.strip_prefix(Self::KEY_SCHEME) {
+                Some(s3_key) => s3_key.to_string(),
+                None => return self.local_fallback.get(clip_id, Some(raw)),
+            },
+            None => self.object_key(clip_id, "opus"),
+        };
         let resp = self
             .rt
             .block_on(self.bucket.get_object(&key))
@@ -220,11 +230,13 @@ impl AudioStore for S3Store {
     }
 
     fn delete(&self, clip_id: &str, stored_key: Option<&str>) -> Result<(), StorageError> {
-        let key = stored_key
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| self.object_key(clip_id, "opus"));
+        let key = match stored_key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => match raw.strip_prefix(Self::KEY_SCHEME) {
+                Some(s3_key) => s3_key.to_string(),
+                None => return self.local_fallback.delete(clip_id, Some(raw)),
+            },
+            None => self.object_key(clip_id, "opus"),
+        };
         let resp = self
             .rt
             .block_on(self.bucket.delete_object(&key))

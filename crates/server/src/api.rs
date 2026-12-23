@@ -290,7 +290,6 @@ where
     })
     .await
     .map_err(|e| ApiError::Internal(format!("pipeline worker panicked: {e}")))??;
-    drop(_permit);
 
     if capture_meta.duration_ms.is_none() {
         let computed_ms = ((audio_stats.duration_secs as f64) * 1000.0).round() as i64;
@@ -318,6 +317,8 @@ where
         .collect();
     let languages: Vec<Option<String>> = extracted.iter().map(|s| s.language.clone()).collect();
 
+    // Persist the audio through the pluggable AudioStore before committing SQLite while
+    // still holding `_permit` so two concurrent uploads with the same `clip_id` never race.
     let policy = {
         let store = state
             .store
@@ -330,7 +331,6 @@ where
     };
     let keep_audio = !policy.should_delete_immediately();
 
-    // Persist the audio through the pluggable AudioStore before committing SQLite.
     let stored_key = if keep_audio {
         let audio_store = state.audio_store.clone();
         let cid = clip_id.clone();
@@ -405,7 +405,9 @@ where
     let entries = match commit_result {
         Ok(entries) => entries,
         Err(err) => {
-            if let Some(key) = stored_key {
+            if !matches!(err, ApiError::Conflict(_))
+                && let Some(key) = stored_key
+            {
                 let audio_store = state.audio_store.clone();
                 let cid = clip_id.clone();
                 let _ =
@@ -414,6 +416,7 @@ where
             return Err(err);
         }
     };
+    drop(_permit);
 
     eprintln!(
         "[api] POST /api/clips clip_id={clip_id} bytes={} segments={} kept_audio={keep_audio}",
