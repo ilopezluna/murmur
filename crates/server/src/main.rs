@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
+use murmur_core::conversation::DEFAULT_CONVERSATION_GAP_SECS;
 use murmur_core::speaker::{DEFAULT_MATCH_THRESHOLD, DEFAULT_SUGGESTION_THRESHOLD, Embedding};
 use tokio::sync::Semaphore;
 
@@ -169,6 +170,12 @@ fn main() {
         .load_registry_with_thresholds(match_threshold, suggestion_threshold)
         .expect("failed to load registry");
 
+    let conversation_gap_secs = std::env::var("MURMUR_CONVERSATION_GAP_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&v| v >= 0)
+        .unwrap_or(DEFAULT_CONVERSATION_GAP_SECS);
+
     let state = Arc::new(AppState {
         store: Mutex::new(store),
         registry: Mutex::new(registry),
@@ -180,6 +187,7 @@ fn main() {
         extraction_semaphore: Arc::new(Semaphore::new(1)),
         clips_dir: data_dir.join("clips"),
         api_token,
+        conversation_gap_secs,
     });
 
     let runtime = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");

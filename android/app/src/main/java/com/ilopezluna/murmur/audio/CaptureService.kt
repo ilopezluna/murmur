@@ -127,8 +127,12 @@ class CaptureService : Service() {
 
     private fun saveClip(clipsDir: File, samples: ShortArray) {
         enforcePendingClipLimit(clipsDir, MAX_PENDING_CHUNKS - 1)
-        val timestamp = Instant.now().toString().replace(":", "-")
+        val metadata = ClipMetadata.fromSamples(samples)
+        val timestamp = Instant.ofEpochMilli(metadata.capturedAtMs).toString().replace(":", "-")
         val clipId = "${timestamp}_${UUID.randomUUID()}"
+        // Write metadata sidecar before publishing the clip file so sync never reads a clip without its metadata.
+        val placeholderFile = File(clipsDir, "$clipId.opus")
+        metadata.writeSidecar(placeholderFile)
         clipEncoder.writeClip(clipsDir, clipId, samples)
         refreshPendingCount(clipsDir)
         requestAutoSync(applicationContext)
@@ -283,6 +287,7 @@ class CaptureService : Service() {
                 ?: return
             val excess = existing.size - maxChunksToKeep.coerceAtLeast(0)
             for (i in 0 until excess) {
+                ClipMetadata.deleteSidecar(existing[i])
                 existing[i].delete()
             }
         }

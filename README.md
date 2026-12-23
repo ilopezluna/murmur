@@ -43,6 +43,13 @@ Optional:
 - `MURMUR_WHISPER_LANGUAGES=ca,es,en` (default): restricts auto-detected languages to this allow-list (re-transcribing with the first/primary language if `-l auto` drifts outside it). Set a single code (e.g. `ca`) to force that language directly.
 - `MURMUR_WHISPER_PROMPT`: optional initial vocabulary/orthography prompt passed to Whisper.
 - `MURMUR_VAD_MODEL=./models/ggml-silero-v6.2.0.bin`: enables `whisper-cli`'s built-in Silero VAD (`--vad`).
+- `MURMUR_CONVERSATION_GAP_SECS=90` (default): maximum silence gap in seconds between consecutive clips belonging to the same conversation in `GET /api/conversations`.
+
+### HTTP API Highlights
+
+- `POST /api/clips`: accepts WAV, Ogg Opus (`audio/ogg`), or M4A (`audio/mp4`) with optional capture-time metadata headers `x-captured-at-ms`, `x-duration-ms`, `x-mean-rms`, and `x-tz-offset-minutes`.
+- `GET /api/timeline`: orders segments newest-first by `captured_at` (falling back to ingestion time for legacy rows) and returns `captured_at`.
+- `GET /api/conversations?date=YYYY-MM-DD&tz_offset_minutes=N`: returns conversations for the requested local calendar day with `started_at`, `ended_at`, `participants`, and ordered `segments`.
 
 ### Diagnosing Transcription Quality
 

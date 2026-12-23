@@ -845,7 +845,18 @@ where
     }
 
     /// Decodes an audio clip (WAV/Opus/M4A), runs VAD, and extracts `(text, embedding)` pairs without holding DB locks.
-    pub fn extract_segments(&self, audio_path: &Path) -> Result<Vec<(String, Embedding)>, PipelineError> {
+    pub fn extract_segments(
+        &self,
+        audio_path: &Path,
+    ) -> Result<Vec<(String, Embedding)>, PipelineError> {
+        Ok(self.extract_segments_with_stats(audio_path)?.0)
+    }
+
+    /// Like `extract_segments`, also returning decoded `AudioStats` (duration, RMS, peak).
+    pub fn extract_segments_with_stats(
+        &self,
+        audio_path: &Path,
+    ) -> Result<(Vec<(String, Embedding)>, AudioStats), PipelineError> {
         let started = Instant::now();
         let pcm = decode_audio_16khz_mono(audio_path)?;
         let stats = compute_audio_stats(&pcm);
@@ -898,7 +909,7 @@ where
             );
         }
 
-        Ok(items)
+        Ok((items, stats))
     }
 
     /// Processes a recorded 16 kHz mono WAV clip, persisting segments atomically and enforcing retention.

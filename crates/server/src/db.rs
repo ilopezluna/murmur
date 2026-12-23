@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use murmur_core::conversation::ConversationSegment;
 use murmur_core::retention::{ClipRecord, DEFAULT_RETENTION_DAYS, RetentionPolicy};
 use murmur_core::speaker::{
     DEFAULT_MATCH_THRESHOLD, DEFAULT_SUGGESTION_THRESHOLD, Embedding, SpeakerCluster, SpeakerError,
@@ -23,6 +24,15 @@ pub enum DbError {
     Domain(#[from] SpeakerError),
 }
 
+/// Optional capture-time metadata supplied by the client at recording time.
+#[derive(Debug, Clone, Default)]
+pub struct ClipCaptureMetadata {
+    pub captured_at: Option<DateTime<Utc>>,
+    pub duration_ms: Option<i64>,
+    pub mean_rms: Option<f64>,
+    pub tz_offset_minutes: Option<i32>,
+}
+
 /// Timeline row returned by SQLite queries with resolved speaker attribution.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TimelineEntry {
@@ -32,6 +42,8 @@ pub struct TimelineEntry {
     pub suggested_name: Option<String>,
     pub text: String,
     pub recorded_at: String,
+    #[serde(default)]
+    pub captured_at: Option<String>,
     pub clip_id: Option<String>,
 }
 
@@ -100,6 +112,30 @@ impl SqliteStore {
             );
             ",
         )?;
+
+        // Additive nullable columns for capture-time metadata (#37); old rows remain valid.
+        self.ensure_column("audio_clips", "captured_at", "TEXT")?;
+        self.ensure_column("audio_clips", "duration_ms", "INTEGER")?;
+        self.ensure_column("audio_clips", "mean_rms", "REAL")?;
+        self.ensure_column("audio_clips", "tz_offset_minutes", "INTEGER")?;
+        self.ensure_column("segments", "captured_at", "TEXT")?;
+        self.ensure_column("segments", "duration_ms", "INTEGER")?;
+        Ok(())
+    }
+
+    fn ensure_column(&self, table: &str, col: &str, col_type: &str) -> Result<(), DbError> {
+        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|name| name == col);
+        if !exists {
+            self.conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {col} {col_type}"),
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -184,20 +220,53 @@ impl SqliteStore {
         items: &[(String, Embedding)],
         recorded_at: DateTime<Utc>,
     ) -> Result<Vec<TranscriptSegment>, DbError> {
+        self.record_clip_batch_with_meta(
+            registry,
+            processed_clip_id,
+            clip,
+            items,
+            recorded_at,
+            &ClipCaptureMetadata::default(),
+        )
+    }
+
+    /// Like `record_clip_batch`, also storing optional client capture-time metadata.
+    pub fn record_clip_batch_with_meta(
+        &mut self,
+        registry: &mut SpeakerRegistry,
+        processed_clip_id: Option<&str>,
+        clip: Option<(&str, &str)>,
+        items: &[(String, Embedding)],
+        recorded_at: DateTime<Utc>,
+        meta: &ClipCaptureMetadata,
+    ) -> Result<Vec<TranscriptSegment>, DbError> {
         let batch = registry.plan_batch(items)?;
         let tx = self.conn.transaction()?;
+        let recorded_str = recorded_at.to_rfc3339_opts(SecondsFormat::Millis, true);
+        let captured_str = meta
+            .captured_at
+            .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true));
 
         if let Some(id) = processed_clip_id {
             tx.execute(
                 "INSERT INTO processed_clips (clip_id, processed_at) VALUES (?1, ?2)",
-                params![id, recorded_at.to_rfc3339()],
+                params![id, recorded_str],
             )?;
         }
 
         if let Some((clip_id, file_path)) = clip {
             tx.execute(
-                "INSERT INTO audio_clips (id, file_path, recorded_at) VALUES (?1, ?2, ?3)",
-                params![clip_id, file_path, recorded_at.to_rfc3339()],
+                "INSERT INTO audio_clips (id, file_path, recorded_at, captured_at, duration_ms, mean_rms, tz_offset_minutes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    clip_id,
+                    file_path,
+                    recorded_str,
+                    captured_str,
+                    meta.duration_ms,
+                    meta.mean_rms,
+                    meta.tz_offset_minutes,
+                ],
             )?;
         }
 
@@ -220,18 +289,19 @@ impl SqliteStore {
         }
 
         let clip_ref = clip.map(|(id, _)| id);
-        let recorded_str = recorded_at.to_rfc3339();
         for seg in &batch.segments {
             tx.execute(
-                "INSERT INTO segments (id, cluster_id, text, suggested_name, clip_id, recorded_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO segments (id, cluster_id, text, suggested_name, clip_id, recorded_at, captured_at, duration_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     seg.id as i64,
                     seg.cluster_id,
                     seg.text,
                     seg.suggested_name,
                     clip_ref,
-                    recorded_str
+                    recorded_str,
+                    captured_str,
+                    meta.duration_ms,
                 ],
             )?;
         }
@@ -407,11 +477,14 @@ impl SqliteStore {
 
         let mut stmt = self.conn.prepare(
             "SELECT seg.id, seg.cluster_id, COALESCE(spk.display_name, seg.cluster_id) AS speaker_label,
-                    seg.suggested_name, seg.text, seg.recorded_at, seg.clip_id
+                    seg.suggested_name, seg.text, seg.recorded_at,
+                    COALESCE(seg.captured_at, ac.captured_at) AS captured_at,
+                    seg.clip_id
              FROM segments seg
              JOIN speakers spk ON spk.id = seg.cluster_id
+             LEFT JOIN audio_clips ac ON ac.id = seg.clip_id
              WHERE (?1 IS NULL OR COALESCE(spk.display_name, seg.cluster_id) = ?1)
-             ORDER BY seg.recorded_at DESC, seg.id DESC
+             ORDER BY COALESCE(seg.captured_at, ac.captured_at, seg.recorded_at) DESC, seg.id DESC
              LIMIT ?2 OFFSET ?3",
         )?;
         let rows = stmt
@@ -424,11 +497,76 @@ impl SqliteStore {
                     suggested_name: row.get(3)?,
                     text: row.get(4)?,
                     recorded_at: row.get(5)?,
-                    clip_id: row.get(6)?,
+                    captured_at: row.get(6)?,
+                    clip_id: row.get(7)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Queries segments whose effective capture timestamp falls in `[start_utc, end_utc)`.
+    pub fn list_segments_in_range(
+        &self,
+        start_utc: DateTime<Utc>,
+        end_utc: DateTime<Utc>,
+    ) -> Result<Vec<ConversationSegment>, DbError> {
+        // Pad SQL string pre-filter by 1 day on each side so RFC3339 format variations
+        // (`+00:00` vs `Z`) never drop edge rows; exact bounds are checked after parsing.
+        let sql_start = (start_utc - Duration::days(1)).to_rfc3339_opts(SecondsFormat::Secs, true);
+        let sql_end = (end_utc + Duration::days(1)).to_rfc3339_opts(SecondsFormat::Secs, true);
+
+        let mut stmt = self.conn.prepare(
+            "SELECT seg.id, seg.cluster_id, COALESCE(spk.display_name, seg.cluster_id) AS speaker_label,
+                    seg.suggested_name, seg.text,
+                    COALESCE(seg.captured_at, ac.captured_at, seg.recorded_at) AS effective_ts,
+                    COALESCE(seg.duration_ms, ac.duration_ms, 0) AS duration_ms,
+                    seg.clip_id
+             FROM segments seg
+             JOIN speakers spk ON spk.id = seg.cluster_id
+             LEFT JOIN audio_clips ac ON ac.id = seg.clip_id
+             WHERE COALESCE(seg.captured_at, ac.captured_at, seg.recorded_at) >= ?1
+               AND COALESCE(seg.captured_at, ac.captured_at, seg.recorded_at) <= ?2
+             ORDER BY effective_ts ASC, seg.id ASC",
+        )?;
+
+        let raw_rows = stmt
+            .query_map(params![sql_start, sql_end], |row| {
+                let id: i64 = row.get(0)?;
+                Ok((
+                    id as usize,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut segments = Vec::with_capacity(raw_rows.len());
+        for (id, cluster_id, speaker_label, suggested_name, text, ts_raw, duration_ms, clip_id) in
+            raw_rows
+        {
+            let captured_at = DateTime::parse_from_rfc3339(&ts_raw)
+                .map_err(|_| DbError::InvalidTimestamp(ts_raw))?
+                .with_timezone(&Utc);
+            if captured_at >= start_utc && captured_at < end_utc {
+                segments.push(ConversationSegment {
+                    id,
+                    cluster_id,
+                    speaker_label,
+                    suggested_name,
+                    text,
+                    captured_at,
+                    duration_ms,
+                    clip_id,
+                });
+            }
+        }
+        Ok(segments)
     }
 
     /// Lists clips marked `pending_deletion = 1` whose files still need to be removed from disk.
