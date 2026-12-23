@@ -102,6 +102,9 @@ impl From<DbError> for ApiError {
             DbError::Domain(SpeakerError::ClusterNotFound(id)) => {
                 ApiError::NotFound(format!("cluster `{id}` not found"))
             }
+            DbError::Domain(e @ SpeakerError::DimensionMismatch { .. }) => {
+                ApiError::Internal(e.to_string())
+            }
             DbError::Domain(e) => ApiError::BadRequest(e.to_string()),
             other => ApiError::Internal(other.to_string()),
         }
@@ -1444,5 +1447,70 @@ mod tests {
             fake.last_options().unwrap().language_hint.as_deref(),
             Some("es")
         );
+    }
+
+    #[tokio::test]
+    async fn fake_engine_embedding_dimension_mismatch_returns_500_and_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let clips_dir = dir.path().join("clips");
+        let fake = Arc::new(FakeEngine::new(EngineOutput {
+            schema_version: ENGINE_SCHEMA_VERSION,
+            audio: AudioInfo {
+                duration_secs: 1.0,
+                rms: 0.2,
+                peak: 0.5,
+            },
+            is_speech: true,
+            turns: vec![Turn {
+                start_secs: 0.0,
+                end_secs: 1.0,
+                speaker_local: "SPEAKER_00".to_string(),
+                text: "Mismatched dimension synthetic turn.".to_string(),
+                language: Some("en".to_string()),
+                language_probability: Some(0.9),
+                embedding: vec![0.2, 0.2, 0.2, 0.2, 0.2],
+            }],
+        }));
+        let state = test_state_with_engine(clips_dir.clone(), fake);
+        {
+            let mut store = state.store.lock().unwrap();
+            let mut registry = state.registry.lock().unwrap();
+            store
+                .record_segment(
+                    &mut registry,
+                    "Existing stored turn.",
+                    vec![1.0, 0.0, 0.0],
+                    None,
+                    Utc::now(),
+                )
+                .unwrap();
+        }
+        let app = router(state.clone());
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "dim-mismatch-clip")
+            .body(Body::from(make_wav_bytes()))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let body_bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body_json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        let err_msg = body_json["error"].as_str().unwrap();
+        assert!(
+            err_msg.contains("embedding dimension 5 does not match stored dimension 3"),
+            "unexpected error message: {err_msg}"
+        );
+
+        assert!(!clips_dir.join("dim-mismatch-clip.wav").exists());
+        assert!(state.store.lock().unwrap().list_clips().unwrap().is_empty());
+        assert_eq!(
+            state.store.lock().unwrap().list_timeline(None).unwrap().len(),
+            1
+        );
+        assert_eq!(state.registry.lock().unwrap().clusters().len(), 1);
     }
 }

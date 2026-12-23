@@ -16,10 +16,25 @@ pub type Embedding = Vec<f32>;
 pub enum SpeakerError {
     #[error("embedding cannot be empty")]
     EmptyEmbedding,
+    #[error("embedding dimension {actual} does not match stored dimension {expected}; the speaker model changed")]
+    DimensionMismatch { actual: usize, expected: usize },
     #[error("speaker label cannot be blank")]
     BlankLabel,
     #[error("cluster `{0}` not found")]
     ClusterNotFound(String),
+}
+
+fn check_embedding_dimension(
+    clusters: &[SpeakerCluster],
+    embedding: &[f32],
+) -> Result<(), SpeakerError> {
+    if let Some(mismatched) = clusters.iter().find(|c| c.centroid.len() != embedding.len()) {
+        return Err(SpeakerError::DimensionMismatch {
+            actual: embedding.len(),
+            expected: mismatched.centroid.len(),
+        });
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -100,12 +115,12 @@ impl SpeakerRegistry {
         if embedding.is_empty() {
             return Err(SpeakerError::EmptyEmbedding);
         }
+        check_embedding_dimension(&self.clusters, &embedding)?;
 
         let best = self
             .clusters
             .iter()
             .enumerate()
-            .filter(|(_, cluster)| cluster.centroid.len() == embedding.len())
             .map(|(idx, cluster)| (idx, cosine_similarity(&cluster.centroid, &embedding)))
             .max_by(|a, b| a.1.total_cmp(&b.1));
 
@@ -157,11 +172,11 @@ impl SpeakerRegistry {
             if embedding.is_empty() {
                 return Err(SpeakerError::EmptyEmbedding);
             }
+            check_embedding_dimension(&working_clusters, embedding)?;
 
             let best = working_clusters
                 .iter()
                 .enumerate()
-                .filter(|(_, cluster)| cluster.centroid.len() == embedding.len())
                 .map(|(idx, cluster)| (idx, cosine_similarity(&cluster.centroid, embedding)))
                 .max_by(|a, b| a.1.total_cmp(&b.1));
 
@@ -369,16 +384,34 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_embedding_dimension_starts_new_cluster_without_corrupting_legacy() {
+    fn mismatched_embedding_dimension_returns_error_without_mutating_registry() {
         let mut reg = SpeakerRegistry::new(0.55, 0.40);
         reg.ingest_segment("legacy", vec![0.05, 0.95, 0.10]).unwrap();
         reg.label_cluster("Unknown #1", "Legacy").unwrap();
 
         let onnx_vec = vec![0.1_f32; 512];
-        let seg = reg.ingest_segment("onnx", onnx_vec.clone()).unwrap();
-        assert_eq!(seg.cluster_id, "Unknown #2");
-        assert_eq!(seg.suggested_name, None);
+        let err = reg.ingest_segment("onnx", onnx_vec.clone()).unwrap_err();
+        assert!(matches!(
+            err,
+            SpeakerError::DimensionMismatch {
+                actual: 512,
+                expected: 3
+            }
+        ));
+
+        let batch_err = reg
+            .plan_batch(&[("onnx".to_string(), onnx_vec)])
+            .unwrap_err();
+        assert!(matches!(
+            batch_err,
+            SpeakerError::DimensionMismatch {
+                actual: 512,
+                expected: 3
+            }
+        ));
+
+        assert_eq!(reg.clusters().len(), 1);
         assert_eq!(reg.clusters()[0].centroid.len(), 3);
-        assert_eq!(reg.clusters()[1].centroid.len(), 512);
+        assert_eq!(reg.segments().len(), 1);
     }
 }
