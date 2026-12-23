@@ -2175,6 +2175,110 @@ mod tests {
     }
 
     #[test]
+    fn http_asr_transcriber_with_hint_handles_short_low_conf_and_high_conf_clips() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen_paths.clone();
+
+        let server = std::thread::spawn(move || {
+            let responses = [
+                // 1. Short clip with hint="es" -> forced ?language=es
+                r#"{"text":"Vale","language":"es","language_probability":1.0,"segments":[]}"#,
+                // 2. Long clip auto-detect -> low prob (0.40 < 0.60)
+                r#"{"text":"Noise","language":"en","language_probability":0.40,"segments":[]}"#,
+                // 3. Long clip retry with hint="es"
+                r#"{"text":"Retried in Spanish","language":"es","language_probability":1.0,"segments":[]}"#,
+                // 4. Long clip auto-detect -> high prob (0.92 >= 0.60), accepted without retry
+                r#"{"text":"Bon dia a tothom","language":"ca","language_probability":0.92,"segments":[]}"#,
+            ];
+            for body_json in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                let mut header_end_pos = 0usize;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end_pos = pos + 4;
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(header_end_pos + content_len);
+                    }
+                    if let Some(total) = expected_total
+                        && raw.len() >= total
+                    {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw[..header_end_pos]);
+                let first_line = head.lines().next().unwrap_or("").to_string();
+                seen_clone.lock().unwrap().push(first_line);
+
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_json.len(),
+                    body_json
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+
+        let transcriber = HttpAsrTranscriber::new(format!("http://{addr}")).unwrap();
+        let allowed = vec!["ca".to_string(), "es".to_string(), "en".to_string()];
+
+        // 1. Short clip (0.5 s < 3.0 s) forces the hint directly without auto-detect.
+        let short_res = transcriber
+            .transcribe_with_hint(&vec![0.1_f32; 8_000], Some("es"), &allowed)
+            .unwrap();
+        assert_eq!(short_res.text, "Vale");
+        assert_eq!(short_res.language.as_deref(), Some("es"));
+        assert_eq!(short_res.language_probability, None);
+
+        // 2. Long clip (3.5 s) with low-confidence detection retries with the hint.
+        let low_conf = transcriber
+            .transcribe_with_hint(&vec![0.1_f32; 56_000], Some("es"), &allowed)
+            .unwrap();
+        assert_eq!(low_conf.text, "Retried in Spanish");
+        assert_eq!(low_conf.language.as_deref(), Some("es"));
+        assert_eq!(low_conf.language_probability, None);
+
+        // 3. Long clip (3.5 s) with high-confidence detection accepts directly and reports probability.
+        let high_conf = transcriber
+            .transcribe_with_hint(&vec![0.1_f32; 56_000], Some("es"), &allowed)
+            .unwrap();
+        assert_eq!(high_conf.text, "Bon dia a tothom");
+        assert_eq!(high_conf.language.as_deref(), Some("ca"));
+        assert!((high_conf.language_probability.unwrap() - 0.92).abs() < 1e-4);
+
+        server.join().unwrap();
+        let paths = seen_paths.lock().unwrap();
+        assert_eq!(paths.len(), 4);
+        assert!(paths[0].starts_with("POST /transcribe?language=es "));
+        assert!(paths[1].starts_with("POST /transcribe?languages=ca%2Ces%2Cen "));
+        assert!(paths[2].starts_with("POST /transcribe?language=es "));
+        assert!(paths[3].starts_with("POST /transcribe?languages=ca%2Ces%2Cen "));
+    }
+
+    #[test]
     fn fake_diarizer_splits_clip_into_turns_resolves_overlaps_and_drops_short_turns() {
         struct FakeDiarizer;
         impl Diarizer for FakeDiarizer {
