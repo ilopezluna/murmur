@@ -690,6 +690,12 @@ def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path, port: int, 
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "audio file missing"})
                     return
 
+                ext = wav_path.suffix.lower()
+                audio_mime = (
+                    "audio/ogg" if ext in {".opus", ".ogg"}
+                    else "audio/mp4" if ext in {".m4a", ".mp4"}
+                    else "audio/wav"
+                )
                 data = wav_path.read_bytes()
                 total = len(data)
                 range_header = self.headers.get("Range")
@@ -701,7 +707,7 @@ def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path, port: int, 
                     start, end = parsed_range
                     chunk = data[start : end + 1]
                     self.send_response(HTTPStatus.PARTIAL_CONTENT)
-                    self.send_header("Content-Type", "audio/wav")
+                    self.send_header("Content-Type", audio_mime)
                     self.send_header("Accept-Ranges", "bytes")
                     self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
                     self.send_header("Content-Length", str(len(chunk)))
@@ -710,7 +716,7 @@ def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path, port: int, 
                     return
 
                 self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Type", audio_mime)
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Content-Length", str(total))
                 self.end_headers()

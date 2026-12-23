@@ -90,6 +90,194 @@ pub trait SpeakerEmbedder: Send + Sync {
     fn extract_embedding(&self, pcm_16khz: &[f32]) -> Result<Embedding, PipelineError>;
 }
 
+/// Supported uploaded/retained clip container formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioFormat {
+    Wav,
+    OggOpus,
+    M4a,
+}
+
+impl AudioFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Wav => "wav",
+            Self::OggOpus => "opus",
+            Self::M4a => "m4a",
+        }
+    }
+
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Self::Wav => "audio/wav",
+            Self::OggOpus => "audio/ogg",
+            Self::M4a => "audio/mp4",
+        }
+    }
+
+    pub fn detect_magic(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+            return Some(Self::Wav);
+        }
+        if bytes.starts_with(b"OggS") {
+            return Some(Self::OggOpus);
+        }
+        if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+            return Some(Self::M4a);
+        }
+        None
+    }
+
+    pub fn detect(content_type: Option<&str>, bytes: &[u8]) -> Option<Self> {
+        if let Some(fmt) = Self::detect_magic(bytes) {
+            return Some(fmt);
+        }
+        let mime = content_type?
+            .split(';')
+            .next()?
+            .trim()
+            .to_ascii_lowercase();
+        match mime.as_str() {
+            "audio/wav" | "audio/x-wav" | "audio/wave" => Some(Self::Wav),
+            "audio/ogg" | "audio/opus" | "application/ogg" => Some(Self::OggOpus),
+            "audio/mp4" | "audio/m4a" | "audio/x-m4a" | "audio/aac" => Some(Self::M4a),
+            _ => None,
+        }
+    }
+
+    pub fn from_path(path: &Path) -> Self {
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("opus" | "ogg") => Self::OggOpus,
+            Some("m4a" | "mp4") => Self::M4a,
+            _ => Self::Wav,
+        }
+    }
+}
+
+/// Decodes a WAV, Ogg Opus, or M4A/AAC file into 16 kHz mono `f32` samples in `[-1.0, 1.0]`.
+pub fn decode_audio_16khz_mono(path: &Path) -> Result<Vec<f32>, PipelineError> {
+    use std::io::Read;
+
+    let mut header = [0_u8; 12];
+    let n = std::fs::File::open(path)?.read(&mut header)?;
+    match AudioFormat::detect_magic(&header[..n]) {
+        Some(AudioFormat::Wav) => decode_wav_16khz_mono(path),
+        Some(AudioFormat::OggOpus | AudioFormat::M4a) => decode_compressed_16khz_mono(path),
+        None => Err(PipelineError::UnsupportedFormat(
+            "unrecognized audio format (expected WAV, Ogg Opus, or M4A)".to_string(),
+        )),
+    }
+}
+
+/// Maximum decoded audio duration accepted from compressed uploads (36 minutes at 16 kHz,
+/// matching the 64 MiB WAV upload cap and preventing decompression-bomb OOMs).
+pub const MAX_DECODED_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 36 * 60;
+
+fn decode_compressed_16khz_mono(path: &Path) -> Result<Vec<f32>, PipelineError> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    match Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-ar",
+            &TARGET_SAMPLE_RATE.to_string(),
+            "-ac",
+            "1",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(mut child) => {
+            let max_bytes = MAX_DECODED_SAMPLES * 4;
+            let mut raw = Vec::new();
+            let stdout = child.stdout.take().ok_or_else(|| {
+                PipelineError::UnsupportedFormat("failed to capture ffmpeg stdout".to_string())
+            })?;
+            stdout
+                .take((max_bytes + 4) as u64)
+                .read_to_end(&mut raw)?;
+
+            if raw.len() > max_bytes {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PipelineError::UnsupportedFormat(
+                    "decoded audio exceeds maximum allowed duration".to_string(),
+                ));
+            }
+
+            let status = child.wait()?;
+            if !status.success() {
+                let mut stderr = String::new();
+                if let Some(mut err_pipe) = child.stderr.take() {
+                    let _ = err_pipe.read_to_string(&mut stderr);
+                }
+                return Err(PipelineError::UnsupportedFormat(format!(
+                    "ffmpeg decode failed: {}",
+                    stderr.trim()
+                )));
+            }
+            let (chunks, rem) = raw.as_chunks::<4>();
+            if !rem.is_empty() {
+                return Err(PipelineError::UnsupportedFormat(
+                    "ffmpeg returned misaligned f32le PCM output".to_string(),
+                ));
+            }
+            let samples = chunks.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            Ok(samples)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && cfg!(target_os = "macos") => {
+            // macOS fallback when ffmpeg is not installed.
+            let tmp = tempfile::Builder::new()
+                .prefix("murmur-afconvert-")
+                .suffix(".wav")
+                .tempfile()?;
+            let status = Command::new("afconvert")
+                .args([
+                    "-f",
+                    "WAVE",
+                    "-d",
+                    &format!("LEI16@{TARGET_SAMPLE_RATE}"),
+                    "-c",
+                    "1",
+                ])
+                .arg(path)
+                .arg(tmp.path())
+                .output()?;
+            if !status.status.success() {
+                let stderr = String::from_utf8_lossy(&status.stderr);
+                return Err(PipelineError::UnsupportedFormat(format!(
+                    "afconvert decode failed (install ffmpeg for full Opus/M4A support): {}",
+                    stderr.trim()
+                )));
+            }
+            let max_wav_bytes = (MAX_DECODED_SAMPLES as u64) * 2 + 1024;
+            if std::fs::metadata(tmp.path())?.len() > max_wav_bytes {
+                return Err(PipelineError::UnsupportedFormat(
+                    "decoded audio exceeds maximum allowed duration".to_string(),
+                ));
+            }
+            decode_wav_16khz_mono(tmp.path())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(PipelineError::UnsupportedFormat(
+                "ffmpeg not found; install ffmpeg to decode Opus/M4A clips".to_string(),
+            ))
+        }
+        Err(err) => Err(PipelineError::Io(err)),
+    }
+}
+
 /// Decodes a 16 kHz mono WAV file into normalized `f32` samples in `[-1.0, 1.0]`.
 pub fn decode_wav_16khz_mono(path: &Path) -> Result<Vec<f32>, PipelineError> {
     let reader = WavReader::open(path)?;
@@ -656,10 +844,10 @@ where
         }
     }
 
-    /// Decodes a WAV clip, runs VAD, and extracts `(text, embedding)` pairs without holding DB locks.
-    pub fn extract_segments(&self, wav_path: &Path) -> Result<Vec<(String, Embedding)>, PipelineError> {
+    /// Decodes an audio clip (WAV/Opus/M4A), runs VAD, and extracts `(text, embedding)` pairs without holding DB locks.
+    pub fn extract_segments(&self, audio_path: &Path) -> Result<Vec<(String, Embedding)>, PipelineError> {
         let started = Instant::now();
-        let pcm = decode_wav_16khz_mono(wav_path)?;
+        let pcm = decode_audio_16khz_mono(audio_path)?;
         let stats = compute_audio_stats(&pcm);
         let windows = self.vad.detect_speech(&pcm)?;
         let window_count = windows.len();
@@ -1211,5 +1399,53 @@ mod tests {
             .unwrap();
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].text, "Recovered");
+    }
+
+    #[test]
+    fn audio_format_detects_wav_opus_and_m4a() {
+        assert_eq!(
+            AudioFormat::detect(None, b"RIFF\x24\x00\x00\x00WAVEfmt "),
+            Some(AudioFormat::Wav)
+        );
+        assert_eq!(
+            AudioFormat::detect(None, b"OggS\x00\x02\x00\x00"),
+            Some(AudioFormat::OggOpus)
+        );
+        assert_eq!(
+            AudioFormat::detect(None, b"\x00\x00\x00\x20ftypM4A "),
+            Some(AudioFormat::M4a)
+        );
+        assert_eq!(
+            AudioFormat::detect(Some("audio/ogg; codecs=opus"), b""),
+            Some(AudioFormat::OggOpus)
+        );
+        assert_eq!(
+            AudioFormat::detect(Some("audio/mp4"), b""),
+            Some(AudioFormat::M4a)
+        );
+        assert_eq!(AudioFormat::detect(None, b"not-audio"), None);
+    }
+
+    #[test]
+    fn decode_audio_16khz_mono_decodes_m4a_fixture_to_expected_sample_count() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/tone_1s.m4a");
+        let pcm = decode_audio_16khz_mono(&fixture).unwrap();
+        assert!(
+            (15_000..=17_500).contains(&pcm.len()),
+            "expected ~16000 samples for 1s fixture, got {}",
+            pcm.len()
+        );
+        let stats = compute_audio_stats(&pcm);
+        assert!(stats.rms > 0.05, "expected non-silent tone, rms={}", stats.rms);
+    }
+
+    #[test]
+    fn decode_audio_16khz_mono_rejects_unrecognized_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.bin");
+        std::fs::write(&bad, b"not-an-audio-file").unwrap();
+        let err = decode_audio_16khz_mono(&bad).unwrap_err();
+        assert!(matches!(err, PipelineError::UnsupportedFormat(_)));
     }
 }

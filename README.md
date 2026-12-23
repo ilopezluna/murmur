@@ -25,7 +25,7 @@ Always-on Android voice capture with local Mac transcription and speaker identif
 ### 1. Mac Server
 
 ```sh
-brew install whisper-cpp
+brew install whisper-cpp ffmpeg
 mkdir -p models
 curl -L -o models/ggml-large-v3-turbo.bin \
   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
