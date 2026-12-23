@@ -60,6 +60,13 @@ To also enable within-clip speaker diarization (`POST /diarize`), accept the Hug
 - `MURMUR_WHISPER_PROMPT`: optional initial vocabulary/orthography prompt passed to Whisper.
 - `MURMUR_VAD_MODEL=./models/ggml-silero-v6.2.0.bin`: enables `whisper-cli`'s built-in Silero VAD (`--vad`).
 - `MURMUR_CONVERSATION_GAP_SECS=90` (default): maximum silence gap in seconds between consecutive clips belonging to the same conversation in `GET /api/conversations`.
+- `MURMUR_S3_BUCKET` (optional): store retained raw audio clips in an S3-compatible bucket (AWS S3, Cloudflare R2, MinIO) instead of local disk. Also supports `MURMUR_S3_ENDPOINT`, `MURMUR_S3_REGION` (default `us-east-1`), `MURMUR_S3_PREFIX` (default `clips`), and standard `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` env vars (never commit credentials). To test locally with MinIO:
+
+```sh
+docker run --rm -p 9000:9000 -p 9001:9001 \
+  -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
+  quay.io/minio/minio server /data --console-address ":9001"
+```
 
 ### HTTP API Highlights
 

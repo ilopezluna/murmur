@@ -24,6 +24,7 @@ use crate::pipeline::{
     AudioFormat, MAX_DECODED_SAMPLES, PipelineError, PipelineProcessor, SpeakerEmbedder,
     TARGET_SAMPLE_RATE, Transcriber, VoiceActivityDetector,
 };
+use crate::storage::{AudioStore, StorageError};
 
 const MAX_CLIP_DURATION_MS: i64 = (MAX_DECODED_SAMPLES as i64 * 1000) / TARGET_SAMPLE_RATE as i64;
 
@@ -40,6 +41,7 @@ pub struct AppState<V, T, E> {
     pub processor: Arc<PipelineProcessor<V, T, E>>,
     pub extraction_semaphore: Arc<Semaphore>,
     pub clips_dir: PathBuf,
+    pub audio_store: Arc<dyn AudioStore>,
     pub api_token: String,
     pub conversation_gap_secs: i64,
 }
@@ -316,86 +318,102 @@ where
         .collect();
     let languages: Vec<Option<String>> = extracted.iter().map(|s| s.language.clone()).collect();
 
-    let mut store = state
-        .store
-        .lock()
-        .map_err(|_| ApiError::Internal("store lock poisoned".to_string()))?;
-    if store.clip_exists(&clip_id)? {
-        return Err(ApiError::Conflict(format!("clip `{clip_id}` already exists")));
-    }
-
-    let policy = store.retention_policy()?;
+    let policy = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store lock poisoned".to_string()))?;
+        if store.clip_exists(&clip_id)? {
+            return Err(ApiError::Conflict(format!("clip `{clip_id}` already exists")));
+        }
+        store.retention_policy()?
+    };
     let keep_audio = !policy.should_delete_immediately();
-    let final_path = state
-        .clips_dir
-        .join(format!("{clip_id}.{}", audio_format.extension()));
 
-    // Place the audio file before committing SQLite so failed file placement leaves zero DB changes.
-    if keep_audio {
-        temp_file
-            .persist(&final_path)
-            .map_err(|err| ApiError::Internal(format!("failed to persist clip: {}", err.error)))?;
-    }
-
-    let mut registry = state
-        .registry
-        .lock()
-        .map_err(|_| ApiError::Internal("registry lock poisoned".to_string()))?;
-
-    let clip_meta = if keep_audio {
-        Some((clip_id.as_str(), final_path.to_string_lossy().into_owned()))
+    // Persist the audio through the pluggable AudioStore before committing SQLite.
+    let stored_key = if keep_audio {
+        let audio_store = state.audio_store.clone();
+        let cid = clip_id.clone();
+        let payload = body.to_vec();
+        let ct = audio_format.content_type().to_string();
+        let key = tokio::task::spawn_blocking(move || audio_store.put(&cid, &payload, &ct))
+            .await
+            .map_err(|e| ApiError::Internal(format!("storage worker panicked: {e}")))?
+            .map_err(|e| ApiError::Internal(format!("failed to persist clip: {e}")))?;
+        Some(key)
     } else {
         None
     };
-    let clip_tuple = clip_meta.as_ref().map(|(id, p)| (*id, p.as_str()));
 
-    let segments = match store.record_clip_batch_full(
-        &mut registry,
-        Some(&clip_id),
-        clip_tuple,
-        &items,
-        &offsets,
-        &languages,
-        recorded_at,
-        &capture_meta,
-    ) {
-        Ok(segs) => segs,
+    let commit_result: Result<Vec<TimelineEntry>, ApiError> = (|| {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store lock poisoned".to_string()))?;
+        if store.clip_exists(&clip_id)? {
+            return Err(ApiError::Conflict(format!("clip `{clip_id}` already exists")));
+        }
+
+        let mut registry = state
+            .registry
+            .lock()
+            .map_err(|_| ApiError::Internal("registry lock poisoned".to_string()))?;
+
+        let clip_tuple = stored_key.as_deref().map(|key| (clip_id.as_str(), key));
+        let segments = store.record_clip_batch_full(
+            &mut registry,
+            Some(&clip_id),
+            clip_tuple,
+            &items,
+            &offsets,
+            &languages,
+            recorded_at,
+            &capture_meta,
+        )?;
+
+        let captured_at_str = capture_meta
+            .captured_at
+            .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true));
+
+        let entries: Vec<TimelineEntry> = segments
+            .into_iter()
+            .enumerate()
+            .map(|(idx, seg)| {
+                let (label, _) = registry
+                    .segment_attribution(seg.id)
+                    .unwrap_or((&seg.cluster_id, None));
+                let (start_secs, end_secs) = offsets.get(idx).copied().unwrap_or((None, None));
+                let language = languages.get(idx).cloned().flatten();
+                TimelineEntry {
+                    id: seg.id,
+                    cluster_id: seg.cluster_id.clone(),
+                    speaker_label: label.to_string(),
+                    suggested_name: seg.suggested_name,
+                    text: seg.text,
+                    recorded_at: recorded_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+                    captured_at: captured_at_str.clone(),
+                    clip_id: keep_audio.then(|| clip_id.clone()),
+                    start_secs,
+                    end_secs,
+                    language,
+                }
+            })
+            .collect();
+        Ok(entries)
+    })();
+
+    let entries = match commit_result {
+        Ok(entries) => entries,
         Err(err) => {
-            if keep_audio {
-                let _ = std::fs::remove_file(&final_path);
+            if let Some(key) = stored_key {
+                let audio_store = state.audio_store.clone();
+                let cid = clip_id.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || audio_store.delete(&cid, Some(&key))).await;
             }
-            return Err(err.into());
+            return Err(err);
         }
     };
-
-    let captured_at_str = capture_meta
-        .captured_at
-        .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true));
-
-    let entries: Vec<TimelineEntry> = segments
-        .into_iter()
-        .enumerate()
-        .map(|(idx, seg)| {
-            let (label, _) = registry
-                .segment_attribution(seg.id)
-                .unwrap_or((&seg.cluster_id, None));
-            let (start_secs, end_secs) = offsets.get(idx).copied().unwrap_or((None, None));
-            let language = languages.get(idx).cloned().flatten();
-            TimelineEntry {
-                id: seg.id,
-                cluster_id: seg.cluster_id.clone(),
-                speaker_label: label.to_string(),
-                suggested_name: seg.suggested_name,
-                text: seg.text,
-                recorded_at: recorded_at.to_rfc3339_opts(SecondsFormat::Millis, true),
-                captured_at: captured_at_str.clone(),
-                clip_id: keep_audio.then(|| clip_id.clone()),
-                start_secs,
-                end_secs,
-                language,
-            }
-        })
-        .collect();
 
     eprintln!(
         "[api] POST /api/clips clip_id={clip_id} bytes={} segments={} kept_audio={keep_audio}",
@@ -422,19 +440,24 @@ async fn get_clip_audio<V, T, E>(
         return Err(ApiError::NotFound(format!("clip `{clip_id}` not found")));
     };
 
-    let bytes = tokio::fs::read(&file_path).await.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            ApiError::NotFound(format!("audio file for clip `{clip_id}` not found"))
-        } else {
-            ApiError::Internal(format!("failed to read clip audio: {e}"))
-        }
-    })?;
+    let audio_store = state.audio_store.clone();
+    let cid = clip_id.clone();
+    let stored = tokio::task::spawn_blocking(move || audio_store.get(&cid, Some(&file_path)))
+        .await
+        .map_err(|e| ApiError::Internal(format!("storage worker panicked: {e}")))?
+        .map_err(|e| match e {
+            StorageError::NotFound(_) => {
+                ApiError::NotFound(format!("audio file for clip `{clip_id}` not found"))
+            }
+            StorageError::Backend(msg) => {
+                ApiError::Internal(format!("failed to read clip audio: {msg}"))
+            }
+        })?;
 
-    let content_type = AudioFormat::from_path(std::path::Path::new(&file_path)).content_type();
     Ok((
         StatusCode::OK,
-        [(header::CONTENT_TYPE, content_type)],
-        bytes,
+        [(header::CONTENT_TYPE, stored.content_type)],
+        stored.bytes,
     ))
 }
 
@@ -596,6 +619,7 @@ mod tests {
                 TestEmbedder,
             )),
             extraction_semaphore: Arc::new(Semaphore::new(1)),
+            audio_store: Arc::new(crate::storage::LocalDiskStore::new(clips_dir.clone())),
             clips_dir,
             api_token: TEST_TOKEN.to_string(),
             conversation_gap_secs: DEFAULT_CONVERSATION_GAP_SECS,
@@ -1012,6 +1036,7 @@ mod tests {
                     .with_diarizer(Arc::new(TwoTurnDiarizer)),
             ),
             extraction_semaphore: Arc::new(Semaphore::new(1)),
+            audio_store: Arc::new(crate::storage::LocalDiskStore::new(dir.path().join("clips"))),
             clips_dir: dir.path().join("clips"),
             api_token: TEST_TOKEN.to_string(),
             conversation_gap_secs: DEFAULT_CONVERSATION_GAP_SECS,
@@ -1063,5 +1088,126 @@ mod tests {
         assert_eq!(entries[0].end_secs, Some(1.0));
         assert_eq!(entries[1].start_secs, Some(1.0));
         assert_eq!(entries[1].end_secs, Some(2.0));
+    }
+
+    #[tokio::test]
+    async fn pluggable_in_memory_audio_store_handles_upload_fetch_and_retention_delete() {
+        use std::collections::HashMap;
+        use crate::storage::StoredAudio;
+
+        #[derive(Default)]
+        struct InMemoryAudioStore {
+            objects: Mutex<HashMap<String, StoredAudio>>,
+        }
+
+        impl AudioStore for InMemoryAudioStore {
+            fn put(
+                &self,
+                clip_id: &str,
+                bytes: &[u8],
+                content_type: &str,
+            ) -> Result<String, StorageError> {
+                let key = format!("mem://{clip_id}");
+                self.objects.lock().unwrap().insert(
+                    key.clone(),
+                    StoredAudio {
+                        bytes: bytes.to_vec(),
+                        content_type: content_type.to_string(),
+                    },
+                );
+                Ok(key)
+            }
+
+            fn get(
+                &self,
+                clip_id: &str,
+                stored_key: Option<&str>,
+            ) -> Result<StoredAudio, StorageError> {
+                let key = stored_key
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("mem://{clip_id}"));
+                self.objects
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| StorageError::NotFound(clip_id.to_string()))
+            }
+
+            fn delete(
+                &self,
+                clip_id: &str,
+                stored_key: Option<&str>,
+            ) -> Result<(), StorageError> {
+                let key = stored_key
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("mem://{clip_id}"));
+                self.objects.lock().unwrap().remove(&key);
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let clips_dir = dir.path().join("clips");
+        let mem_store = Arc::new(InMemoryAudioStore::default());
+        let db = SqliteStore::open_in_memory().unwrap();
+        let registry = db.load_registry().unwrap();
+        let state = Arc::new(AppState {
+            store: Mutex::new(db),
+            registry: Mutex::new(registry),
+            processor: Arc::new(PipelineProcessor::new(
+                WholeClipVad::default(),
+                TestTranscriber,
+                TestEmbedder,
+            )),
+            extraction_semaphore: Arc::new(Semaphore::new(1)),
+            clips_dir: clips_dir.clone(),
+            audio_store: mem_store.clone(),
+            api_token: TEST_TOKEN.to_string(),
+            conversation_gap_secs: DEFAULT_CONVERSATION_GAP_SECS,
+        });
+        let app = router(state.clone());
+
+        let wav = make_wav_bytes();
+        let upload_req = Request::builder()
+            .method("POST")
+            .uri("/api/clips")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("x-clip-id", "mem-clip-1")
+            .body(Body::from(wav.clone()))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(upload_req).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+        // Stored in memory backend, NOT persisted on local disk.
+        assert!(!clips_dir.join("mem-clip-1.wav").exists());
+        assert_eq!(mem_store.objects.lock().unwrap().len(), 1);
+
+        let fetch_req = Request::builder()
+            .uri("/api/clips/mem-clip-1/audio")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(fetch_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "audio/wav");
+        assert_eq!(
+            res.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            wav.as_slice()
+        );
+
+        // Retention cleanup deletes through AudioStore.
+        let deleted = state
+            .store
+            .lock()
+            .unwrap()
+            .run_retention_cleanup_with_store(
+                Utc::now() + chrono::Duration::days(31),
+                mem_store.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(deleted, 1);
+        assert!(mem_store.objects.lock().unwrap().is_empty());
     }
 }

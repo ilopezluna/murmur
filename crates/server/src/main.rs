@@ -5,6 +5,7 @@ pub mod db;
 pub mod embedder;
 pub mod fbank;
 pub mod pipeline;
+pub mod storage;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -26,6 +27,7 @@ use crate::pipeline::{
     SpeakerEmbedder, Transcriber, WhisperCliTranscriber, WhisperServerTranscriber, WholeClipVad,
     parse_allowed_languages,
 };
+use crate::storage::{AudioStore, LocalDiskStore, S3Store};
 
 /// Selects between the local Python ASR sidecar, persistent `whisper-server`, and per-clip `whisper-cli`.
 enum ServerTranscriber {
@@ -206,8 +208,42 @@ fn main() {
         "[startup] speaker thresholds: match={match_threshold:.2} suggestion={suggestion_threshold:.2}"
     );
 
+    let runtime = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+
+    let clips_dir = data_dir.join("clips");
+    let s3_bucket = std::env::var("MURMUR_S3_BUCKET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let audio_store: Arc<dyn AudioStore> = match s3_bucket {
+        Some(bucket) => {
+            let endpoint = std::env::var("MURMUR_S3_ENDPOINT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let region = std::env::var("MURMUR_S3_REGION")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "us-east-1".to_string());
+            let prefix = std::env::var("MURMUR_S3_PREFIX").unwrap_or_else(|_| "clips".to_string());
+            eprintln!("[startup] using S3 audio storage bucket={bucket} region={region}");
+            Arc::new(
+                S3Store::from_env(
+                    &bucket,
+                    endpoint.as_deref(),
+                    &region,
+                    &prefix,
+                    runtime.handle().clone(),
+                )
+                .expect("failed to configure S3 audio storage"),
+            )
+        }
+        None => Arc::new(LocalDiskStore::new(clips_dir.clone())),
+    };
+
     let mut store = SqliteStore::open(data_dir.join("murmur.db")).expect("failed to open sqlite db");
-    if let Err(err) = store.run_retention_cleanup(Utc::now()) {
+    if let Err(err) = store.run_retention_cleanup_with_store(Utc::now(), audio_store.as_ref()) {
         eprintln!("warning: startup retention cleanup failed: {err}");
     }
     let registry = store
@@ -237,12 +273,12 @@ fn main() {
                 .with_diarizer(diarizer),
         ),
         extraction_semaphore: Arc::new(Semaphore::new(1)),
-        clips_dir: data_dir.join("clips"),
+        clips_dir,
+        audio_store,
         api_token,
         conversation_gap_secs,
     });
 
-    let runtime = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
     runtime.block_on(async move {
         let cleanup_state = state.clone();
         tokio::spawn(async move {
@@ -250,11 +286,18 @@ fn main() {
             interval.tick().await; // skip immediate tick (already ran at startup)
             loop {
                 interval.tick().await;
-                if let Ok(mut guard) = cleanup_state.store.lock()
-                    && let Err(err) = guard.run_retention_cleanup(Utc::now())
-                {
-                    eprintln!("warning: periodic retention cleanup failed: {err}");
-                }
+                let state_for_blocking = cleanup_state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(mut guard) = state_for_blocking.store.lock()
+                        && let Err(err) = guard.run_retention_cleanup_with_store(
+                            Utc::now(),
+                            state_for_blocking.audio_store.as_ref(),
+                        )
+                    {
+                        eprintln!("warning: periodic retention cleanup failed: {err}");
+                    }
+                })
+                .await;
             }
         });
 
