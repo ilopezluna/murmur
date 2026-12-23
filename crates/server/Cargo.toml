@@ -10,7 +10,7 @@ axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 hound = "3.5"
 murmur-core = { path = "../core" }
-ort = "2.0.0-rc.10"
+ort = "2.0.0-rc.15"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustfft = "6"

@@ -181,4 +181,42 @@ mod tests {
         assert_eq!(frames, 1);
         assert_eq!(feats.len(), NUM_MEL_BINS);
     }
+
+    #[test]
+    fn fbank_separates_low_and_high_frequency_tones_into_expected_mel_bins() {
+        // 0.25 s of 440 Hz followed by 0.25 s of 3000 Hz so CMN preserves contrast across time.
+        let half = SAMPLE_RATE / 4;
+        let mut pcm = Vec::with_capacity(half * 2);
+        for i in 0..half {
+            pcm.push(0.5 * (2.0 * PI * 440.0 * i as f32 / SAMPLE_RATE as f32).sin());
+        }
+        for i in 0..half {
+            pcm.push(0.5 * (2.0 * PI * 3000.0 * i as f32 / SAMPLE_RATE as f32).sin());
+        }
+
+        let (frames, feats) = extract_kaldi_fbank(&pcm);
+        assert!(frames >= 40);
+
+        // Find dominant mel bin in an interior low-tone frame (t=10) vs high-tone frame (t=frames-10).
+        let peak_bin = |t: usize| -> usize {
+            let row = &feats[t * NUM_MEL_BINS..(t + 1) * NUM_MEL_BINS];
+            row.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0
+        };
+        let low_bin = peak_bin(10);
+        let high_bin = peak_bin(frames - 10);
+
+        // HTK mel scale over 20..8000 Hz (80 bins): 440 Hz maps near bin ~15, 3000 Hz near bin ~52.
+        assert!(
+            (12..=19).contains(&low_bin),
+            "440 Hz peaked at unexpected mel bin {low_bin}"
+        );
+        assert!(
+            (48..=56).contains(&high_bin),
+            "3000 Hz peaked at unexpected mel bin {high_bin}"
+        );
+    }
 }
