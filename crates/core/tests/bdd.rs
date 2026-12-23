@@ -1,5 +1,9 @@
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use cucumber::{World, given, then, when};
+use murmur_core::conversation::{
+    Conversation, ConversationSegment, DEFAULT_CONVERSATION_GAP_SECS,
+    group_into_conversations_with_gap, local_day_bounds,
+};
 use murmur_core::retention::{ClipRecord, RetentionEvaluation, RetentionPolicy};
 use murmur_core::speaker::{Embedding, SpeakerRegistry};
 
@@ -11,6 +15,9 @@ pub struct MurmurWorld {
     now: DateTime<Utc>,
     retention_eval: Option<RetentionEvaluation>,
     delete_immediately: bool,
+    conversation_gap_secs: i64,
+    conv_segments: Vec<ConversationSegment>,
+    conversations: Vec<Conversation>,
 }
 
 impl Default for MurmurWorld {
@@ -22,6 +29,9 @@ impl Default for MurmurWorld {
             now: Utc::now(),
             retention_eval: None,
             delete_immediately: false,
+            conversation_gap_secs: DEFAULT_CONVERSATION_GAP_SECS,
+            conv_segments: Vec::new(),
+            conversations: Vec::new(),
         }
     }
 }
@@ -131,6 +141,89 @@ fn retained_count(world: &mut MurmurWorld, expected: usize) {
 #[then("its audio file should be deleted immediately")]
 fn deleted_immediately(world: &mut MurmurWorld) {
     assert!(world.delete_immediately);
+}
+
+#[given(regex = r"^a conversation gap limit of (\d+) seconds$")]
+fn set_conversation_gap(world: &mut MurmurWorld, secs: i64) {
+    world.conversation_gap_secs = secs;
+    world.conv_segments.clear();
+    world.conversations.clear();
+}
+
+#[given(
+    regex = r#"^a clip at "([^"]+)" lasting (\d+) seconds by "([^"]+)" saying "([^"]+)"$"#
+)]
+fn add_conversation_clip(
+    world: &mut MurmurWorld,
+    ts: String,
+    secs: i64,
+    speaker: String,
+    text: String,
+) {
+    let captured_at = DateTime::parse_from_rfc3339(&ts)
+        .expect("valid RFC3339 timestamp")
+        .with_timezone(&Utc);
+    let id = world.conv_segments.len() + 1;
+    world.conv_segments.push(ConversationSegment {
+        id,
+        cluster_id: speaker.clone(),
+        speaker_label: speaker,
+        suggested_name: None,
+        text,
+        captured_at,
+        duration_ms: secs * 1000,
+        clip_id: Some(format!("clip-{id}")),
+    });
+}
+
+#[when("clips are grouped into conversations")]
+fn run_conversation_grouping(world: &mut MurmurWorld) {
+    world.conversations =
+        group_into_conversations_with_gap(&world.conv_segments, world.conversation_gap_secs);
+}
+
+#[when(
+    regex = r#"^filtering clips for local date "([^"]+)" with timezone offset (-?\d+) minutes$"#
+)]
+fn filter_and_group_for_local_date(world: &mut MurmurWorld, date_str: String, tz_offset: i32) {
+    let date = NaiveDate::parse_from_str(&date_str, "%Y-%m-%d").expect("valid date");
+    let (start, end) = local_day_bounds(date, tz_offset).expect("valid day bounds");
+    let filtered: Vec<ConversationSegment> = world
+        .conv_segments
+        .iter()
+        .filter(|s| s.captured_at >= start && s.captured_at < end)
+        .cloned()
+        .collect();
+    world.conversations = group_into_conversations_with_gap(&filtered, world.conversation_gap_secs);
+}
+
+#[then(regex = r"^there (?:is|are) (\d+) conversations?$")]
+fn check_conversation_count(world: &mut MurmurWorld, expected: usize) {
+    assert_eq!(world.conversations.len(), expected);
+}
+
+#[then(regex = r"^conversation (\d+) has (\d+) segments and (\d+) participants$")]
+fn check_conversation_counts(
+    world: &mut MurmurWorld,
+    conv_idx: usize,
+    seg_count: usize,
+    part_count: usize,
+) {
+    let conv = &world.conversations[conv_idx - 1];
+    assert_eq!(conv.segments.len(), seg_count);
+    assert_eq!(conv.participants.len(), part_count);
+}
+
+#[then(regex = r#"^conversation (\d+) starts with "([^"]+)" and ends with "([^"]+)"$"#)]
+fn check_conversation_order(
+    world: &mut MurmurWorld,
+    conv_idx: usize,
+    first_text: String,
+    last_text: String,
+) {
+    let conv = &world.conversations[conv_idx - 1];
+    assert_eq!(conv.segments.first().unwrap().text, first_text);
+    assert_eq!(conv.segments.last().unwrap().text, last_text);
 }
 
 #[tokio::main]

@@ -1,5 +1,6 @@
 package com.ilopezluna.murmur.network
 
+import com.ilopezluna.murmur.audio.ClipMetadata
 import com.ilopezluna.murmur.audio.OpusEncoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -64,10 +65,19 @@ class MurmurApiClient(
                 val safeBase = normalizeSecureBaseUrl(baseUrl)
                 val clipId = file.nameWithoutExtension
                 val mediaType = clipContentType(file).toMediaType()
-                val request = Request.Builder()
+                val metadata = ClipMetadata.readSidecar(file)
+                val reqBuilder = Request.Builder()
                     .url("$safeBase/api/clips")
                     .header("Authorization", "Bearer ${token.trim()}")
                     .header("x-clip-id", clipId)
+                if (metadata != null) {
+                    reqBuilder
+                        .header("x-captured-at-ms", metadata.capturedAtMs.toString())
+                        .header("x-duration-ms", metadata.durationMs.toString())
+                        .header("x-mean-rms", String.format(java.util.Locale.US, "%.6f", metadata.meanRms))
+                        .header("x-tz-offset-minutes", metadata.tzOffsetMinutes.toString())
+                }
+                val request = reqBuilder
                     .post(file.asRequestBody(mediaType))
                     .build()
 
@@ -78,6 +88,7 @@ class MurmurApiClient(
                         check(response.isSuccessful) { "upload failed (${response.code})" }
                     }
                 }
+                ClipMetadata.deleteSidecar(file)
                 file.delete()
                 Unit
             }

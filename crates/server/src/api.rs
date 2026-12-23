@@ -10,13 +10,16 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use murmur_core::conversation::{
+    Conversation, group_into_conversations_with_gap, local_day_bounds,
+};
 use murmur_core::retention::{DEFAULT_RETENTION_DAYS, RetentionPolicy};
 use murmur_core::speaker::{SpeakerError, SpeakerRegistry};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
-use crate::db::{DbError, SqliteStore, TimelineEntry};
+use crate::db::{ClipCaptureMetadata, DbError, SqliteStore, TimelineEntry};
 use crate::pipeline::{
     AudioFormat, PipelineError, PipelineProcessor, SpeakerEmbedder, Transcriber,
     VoiceActivityDetector,
@@ -36,6 +39,7 @@ pub struct AppState<V, T, E> {
     pub extraction_semaphore: Arc<Semaphore>,
     pub clips_dir: PathBuf,
     pub api_token: String,
+    pub conversation_gap_secs: i64,
 }
 
 #[derive(Serialize)]
@@ -49,6 +53,13 @@ pub struct TimelineQuery {
     pub speaker: Option<String>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+}
+
+#[derive(Deserialize)]
+pub struct ConversationsQuery {
+    pub date: String,
+    #[serde(default)]
+    pub tz_offset_minutes: i32,
 }
 
 #[derive(Deserialize)]
@@ -119,6 +130,7 @@ where
         )
         .route("/api/clips/{clip_id}/audio", get(get_clip_audio::<V, T, E>))
         .route("/api/timeline", get(get_timeline::<V, T, E>))
+        .route("/api/conversations", get(get_conversations::<V, T, E>))
         .route("/api/speakers/{cluster_id}/label", post(label_speaker::<V, T, E>))
         .route(
             "/api/settings/retention",
@@ -212,6 +224,34 @@ where
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or(now);
 
+    let captured_at = headers
+        .get("x-captured-at-ms")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .and_then(DateTime::from_timestamp_millis);
+    let duration_ms = headers
+        .get("x-duration-ms")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .filter(|&d| d >= 0);
+    let mean_rms = headers
+        .get("x-mean-rms")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let tz_offset_minutes = headers
+        .get("x-tz-offset-minutes")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<i32>().ok())
+        .filter(|m| (-840..=840).contains(m));
+
+    let capture_meta = ClipCaptureMetadata {
+        captured_at,
+        duration_ms,
+        mean_rms,
+        tz_offset_minutes,
+    };
+
     {
         let store = state
             .store
@@ -286,12 +326,13 @@ where
     };
     let clip_tuple = clip_meta.as_ref().map(|(id, p)| (*id, p.as_str()));
 
-    let segments = match store.record_clip_batch(
+    let segments = match store.record_clip_batch_with_meta(
         &mut registry,
         Some(&clip_id),
         clip_tuple,
         &items,
         recorded_at,
+        &capture_meta,
     ) {
         Ok(segs) => segs,
         Err(err) => {
@@ -301,6 +342,10 @@ where
             return Err(err.into());
         }
     };
+
+    let captured_at_str = capture_meta
+        .captured_at
+        .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true));
 
     let entries: Vec<TimelineEntry> = segments
         .into_iter()
@@ -314,7 +359,8 @@ where
                 speaker_label: label.to_string(),
                 suggested_name: seg.suggested_name,
                 text: seg.text,
-                recorded_at: recorded_at.to_rfc3339(),
+                recorded_at: recorded_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+                captured_at: captured_at_str.clone(),
                 clip_id: keep_audio.then(|| clip_id.clone()),
             }
         })
@@ -384,6 +430,31 @@ async fn get_timeline<V, T, E>(
     Ok(Json(entries))
 }
 
+async fn get_conversations<V, T, E>(
+    State(state): State<Arc<AppState<V, T, E>>>,
+    Query(query): Query<ConversationsQuery>,
+) -> Result<Json<Vec<Conversation>>, ApiError> {
+    let date = NaiveDate::parse_from_str(query.date.trim(), "%Y-%m-%d").map_err(|_| {
+        ApiError::BadRequest("date must be formatted as YYYY-MM-DD".to_string())
+    })?;
+    let (start_utc, end_utc) =
+        local_day_bounds(date, query.tz_offset_minutes).ok_or_else(|| {
+            ApiError::BadRequest(
+                "tz_offset_minutes must be between -840 and 840".to_string(),
+            )
+        })?;
+
+    let segments = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store lock poisoned".to_string()))?;
+        store.list_segments_in_range(start_utc, end_utc)?
+    };
+    let conversations = group_into_conversations_with_gap(&segments, state.conversation_gap_secs);
+    Ok(Json(conversations))
+}
+
 async fn label_speaker<V, T, E>(
     State(state): State<Arc<AppState<V, T, E>>>,
     Path(cluster_id): Path<String>,
@@ -435,6 +506,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
+    use murmur_core::conversation::DEFAULT_CONVERSATION_GAP_SECS;
     use murmur_core::speaker::Embedding;
     use tower::ServiceExt;
 
@@ -495,6 +567,7 @@ mod tests {
             extraction_semaphore: Arc::new(Semaphore::new(1)),
             clips_dir,
             api_token: TEST_TOKEN.to_string(),
+            conversation_gap_secs: DEFAULT_CONVERSATION_GAP_SECS,
         })
     }
 
@@ -784,5 +857,82 @@ mod tests {
         assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "audio/mp4");
         let body = res.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body.as_ref(), m4a_bytes.as_slice());
+    }
+
+    #[tokio::test]
+    async fn conversations_endpoint_groups_clips_for_local_day_and_timeline_orders_by_captured_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(test_state(dir.path().join("clips")));
+
+        // Upload two clips 30s apart (same conversation) and a third 3 minutes later (new conversation),
+        // uploaded out of order to verify ordering by x-captured-at-ms rather than ingestion time.
+        let t1 = DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let t2 = DateTime::parse_from_rfc3339("2026-06-01T10:00:40Z")
+            .unwrap()
+            .timestamp_millis();
+        let t3 = DateTime::parse_from_rfc3339("2026-06-01T10:05:00Z")
+            .unwrap()
+            .timestamp_millis();
+
+        for (id, ts_ms) in [("c-2", t2), ("c-3", t3), ("c-1", t1)] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/clips")
+                .header("authorization", format!("Bearer {TEST_TOKEN}"))
+                .header("x-clip-id", id)
+                .header("x-captured-at-ms", ts_ms.to_string())
+                .header("x-duration-ms", "10000")
+                .header("x-mean-rms", "0.18")
+                .header("x-tz-offset-minutes", "120")
+                .body(Body::from(make_wav_bytes()))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::CREATED
+            );
+        }
+
+        // Timeline must order newest-first by captured_at: c-3, c-2, c-1.
+        let tl_req = Request::builder()
+            .uri("/api/timeline")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let tl_res = app.clone().oneshot(tl_req).await.unwrap();
+        assert_eq!(tl_res.status(), StatusCode::OK);
+        let entries: Vec<TimelineEntry> =
+            serde_json::from_slice(&tl_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let clip_ids: Vec<_> = entries.iter().filter_map(|e| e.clip_id.as_deref()).collect();
+        assert_eq!(clip_ids, vec!["c-3", "c-2", "c-1"]);
+        assert!(entries[0].captured_at.is_some());
+
+        // Conversations endpoint returns 2 conversations for 2026-06-01 (UTC+2).
+        let conv_req = Request::builder()
+            .uri("/api/conversations?date=2026-06-01&tz_offset_minutes=120")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let conv_res = app.clone().oneshot(conv_req).await.unwrap();
+        assert_eq!(conv_res.status(), StatusCode::OK);
+        let convs: Vec<Conversation> =
+            serde_json::from_slice(&conv_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(convs.len(), 2);
+        assert_eq!(convs[0].segments.len(), 2);
+        assert_eq!(convs[1].segments.len(), 1);
+
+        // Invalid date returns 400.
+        let bad_req = Request::builder()
+            .uri("/api/conversations?date=not-a-date")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(bad_req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 }
