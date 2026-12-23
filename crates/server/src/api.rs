@@ -24,6 +24,9 @@ use crate::pipeline::{
 /// Maximum WAV payload accepted by `POST /api/clips` (64 MiB, ~34 min at 16 kHz mono PCM16).
 pub const MAX_CLIP_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum page size accepted by `GET /api/timeline?limit=...`.
+pub const MAX_TIMELINE_PAGE_LIMIT: usize = 200;
+
 /// Shared authoritative application state.
 pub struct AppState<V, T, E> {
     pub store: Mutex<SqliteStore>,
@@ -43,6 +46,8 @@ struct HealthResponse {
 #[derive(Deserialize)]
 pub struct TimelineQuery {
     pub speaker: Option<String>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -304,11 +309,22 @@ async fn get_timeline<V, T, E>(
     State(state): State<Arc<AppState<V, T, E>>>,
     Query(query): Query<TimelineQuery>,
 ) -> Result<Json<Vec<TimelineEntry>>, ApiError> {
+    let limit = match query.limit {
+        Some(0) => {
+            return Err(ApiError::BadRequest(format!(
+                "limit must be between 1 and {MAX_TIMELINE_PAGE_LIMIT}"
+            )));
+        }
+        Some(n) => Some(n.min(MAX_TIMELINE_PAGE_LIMIT)),
+        None => None,
+    };
+    let offset = query.offset.unwrap_or(0);
+
     let store = state
         .store
         .lock()
         .map_err(|_| ApiError::Internal("store lock poisoned".to_string()))?;
-    let entries = store.list_timeline(query.speaker.as_deref())?;
+    let entries = store.list_timeline_page(query.speaker.as_deref(), limit, offset)?;
     Ok(Json(entries))
 }
 
@@ -571,5 +587,68 @@ mod tests {
             .unwrap();
         let res = app.oneshot(upload_req).await.unwrap();
         assert_eq!(res.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn timeline_endpoint_supports_newest_first_pagination() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path().join("clips"));
+        {
+            let mut store = state.store.lock().unwrap();
+            let mut registry = state.registry.lock().unwrap();
+            let base = Utc::now() - chrono::Duration::minutes(5);
+            for (idx, text) in ["Older", "Middle", "Newest"].into_iter().enumerate() {
+                store
+                    .record_segment(
+                        &mut registry,
+                        text,
+                        vec![1.0, 0.0, 0.0],
+                        None,
+                        base + chrono::Duration::minutes(idx as i64),
+                    )
+                    .unwrap();
+            }
+        }
+        let app = router(state);
+
+        let page1_req = Request::builder()
+            .uri("/api/timeline?limit=2&offset=0")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let page1_res = app.clone().oneshot(page1_req).await.unwrap();
+        assert_eq!(page1_res.status(), StatusCode::OK);
+        let page1: Vec<TimelineEntry> =
+            serde_json::from_slice(&page1_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            page1.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+            vec!["Newest", "Middle"]
+        );
+
+        let page2_req = Request::builder()
+            .uri("/api/timeline?limit=2&offset=2")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let page2_res = app.clone().oneshot(page2_req).await.unwrap();
+        assert_eq!(page2_res.status(), StatusCode::OK);
+        let page2: Vec<TimelineEntry> =
+            serde_json::from_slice(&page2_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            page2.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+            vec!["Older"]
+        );
+
+        let zero_limit_req = Request::builder()
+            .uri("/api/timeline?limit=0")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(zero_limit_req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 }

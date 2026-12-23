@@ -364,18 +364,35 @@ impl SqliteStore {
         Ok(targets)
     }
 
-    /// Queries all transcript segments in chronological order, resolving speaker display names.
+    /// Queries all transcript segments newest-first, resolving speaker display names.
     pub fn list_timeline(&self, speaker_filter: Option<&str>) -> Result<Vec<TimelineEntry>, DbError> {
+        self.list_timeline_page(speaker_filter, None, 0)
+    }
+
+    /// Queries a page of transcript segments newest-first (`recorded_at DESC, id DESC`).
+    pub fn list_timeline_page(
+        &self,
+        speaker_filter: Option<&str>,
+        limit: Option<usize>,
+        offset: usize,
+    ) -> Result<Vec<TimelineEntry>, DbError> {
+        let sql_limit: i64 = match limit {
+            Some(n) => i64::try_from(n).unwrap_or(i64::MAX),
+            None => -1,
+        };
+        let sql_offset: i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+
         let mut stmt = self.conn.prepare(
             "SELECT seg.id, seg.cluster_id, COALESCE(spk.display_name, seg.cluster_id) AS speaker_label,
                     seg.suggested_name, seg.text, seg.recorded_at
              FROM segments seg
              JOIN speakers spk ON spk.id = seg.cluster_id
              WHERE (?1 IS NULL OR COALESCE(spk.display_name, seg.cluster_id) = ?1)
-             ORDER BY seg.recorded_at ASC, seg.id ASC",
+             ORDER BY seg.recorded_at DESC, seg.id DESC
+             LIMIT ?2 OFFSET ?3",
         )?;
         let rows = stmt
-            .query_map(params![speaker_filter], |row| {
+            .query_map(params![speaker_filter, sql_limit, sql_offset], |row| {
                 let id: i64 = row.get(0)?;
                 Ok(TimelineEntry {
                     id: id as usize,
@@ -583,5 +600,58 @@ mod tests {
         let loaded = store.retention_policy().unwrap();
         assert!(!loaded.enabled);
         assert!(loaded.should_delete_immediately());
+    }
+
+    #[test]
+    fn timeline_orders_newest_first_and_paginates() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let mut registry = store.load_registry().unwrap();
+        let t0 = Utc::now() - Duration::minutes(10);
+
+        store
+            .record_segment(&mut registry, "First", vec![1.0, 0.0, 0.0], None, t0)
+            .unwrap();
+        store
+            .record_segment(
+                &mut registry,
+                "Second",
+                vec![1.0, 0.0, 0.0],
+                None,
+                t0 + Duration::minutes(1),
+            )
+            .unwrap();
+        store
+            .record_segment(
+                &mut registry,
+                "Third",
+                vec![1.0, 0.0, 0.0],
+                None,
+                t0 + Duration::minutes(2),
+            )
+            .unwrap();
+
+        let all: Vec<String> = store
+            .list_timeline(None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.text)
+            .collect();
+        assert_eq!(all, vec!["Third", "Second", "First"]);
+
+        let page1: Vec<String> = store
+            .list_timeline_page(None, Some(2), 0)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.text)
+            .collect();
+        assert_eq!(page1, vec!["Third", "Second"]);
+
+        let page2: Vec<String> = store
+            .list_timeline_page(None, Some(2), 2)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.text)
+            .collect();
+        assert_eq!(page2, vec!["First"]);
     }
 }
