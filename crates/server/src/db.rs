@@ -32,6 +32,7 @@ pub struct TimelineEntry {
     pub suggested_name: Option<String>,
     pub text: String,
     pub recorded_at: String,
+    pub clip_id: Option<String>,
 }
 
 /// Authoritative SQLite store backing `murmur-server`.
@@ -364,6 +365,19 @@ impl SqliteStore {
         Ok(targets)
     }
 
+    /// Returns the stored file path for an active (non-pending-deletion) audio clip.
+    pub fn get_clip_path(&self, clip_id: &str) -> Result<Option<String>, DbError> {
+        let path: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT file_path FROM audio_clips WHERE id = ?1 AND pending_deletion = 0",
+                params![clip_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(path)
+    }
+
     /// Queries all transcript segments newest-first, resolving speaker display names.
     pub fn list_timeline(&self, speaker_filter: Option<&str>) -> Result<Vec<TimelineEntry>, DbError> {
         self.list_timeline_page(speaker_filter, None, 0)
@@ -384,7 +398,7 @@ impl SqliteStore {
 
         let mut stmt = self.conn.prepare(
             "SELECT seg.id, seg.cluster_id, COALESCE(spk.display_name, seg.cluster_id) AS speaker_label,
-                    seg.suggested_name, seg.text, seg.recorded_at
+                    seg.suggested_name, seg.text, seg.recorded_at, seg.clip_id
              FROM segments seg
              JOIN speakers spk ON spk.id = seg.cluster_id
              WHERE (?1 IS NULL OR COALESCE(spk.display_name, seg.cluster_id) = ?1)
@@ -401,6 +415,7 @@ impl SqliteStore {
                     suggested_name: row.get(3)?,
                     text: row.get(4)?,
                     recorded_at: row.get(5)?,
+                    clip_id: row.get(6)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

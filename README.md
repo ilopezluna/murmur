@@ -42,6 +42,16 @@ Optional:
 - `MURMUR_WHISPER_PROMPT`: optional initial vocabulary/orthography prompt passed to Whisper.
 - `MURMUR_VAD_MODEL=./models/ggml-silero-v6.2.0.bin`: enables `whisper-cli`'s built-in Silero VAD (`--vad`).
 
+### Diagnosing Transcription Quality
+
+When 30-day audio retention is enabled, each transcript entry links to its `clip_id` (and can be fetched via `GET /api/clips/{clip_id}/audio`). Compare recent stored transcripts against a stronger model or forced languages (`ca`/`es`) with:
+
+```sh
+python3 scripts/eval_clips.py --db ./data/murmur.db --model ./models/ggml-large-v3.bin --langs auto,ca,es --limit 15
+```
+
+Pass `--only-stats` to inspect clip durations, RMS/peak levels, and stored transcripts without running Whisper.
+
 The server listens on `0.0.0.0:8787`. Expose it over HTTPS (for example, `tailscale serve 8787`) so the bearer token is never sent in cleartext.
 
 ### 2. Android Client
