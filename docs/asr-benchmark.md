@@ -35,6 +35,14 @@ python3 scripts/eval_clips.py --golden data/golden_set.jsonl --backend whisper-c
 # faster-whisper candidates (venv with scripts/requirements-eval.txt)
 python3 scripts/eval_clips.py --golden data/golden_set.jsonl --backend faster-whisper \
   --model projecte-aina/faster-whisper-large-v3-ca-3catparla --langs auto,ca,es --out aina.jsonl
+
+# Controls: same backend (faster-whisper) with large-v3-turbo, and with a Catalan initial prompt
+python3 scripts/eval_clips.py --golden data/golden_set.jsonl --backend faster-whisper \
+  --model Systran/faster-whisper-large-v3-turbo --langs auto,ca,es --out fw-turbo.jsonl
+
+python3 scripts/eval_clips.py --golden data/golden_set.jsonl --backend faster-whisper \
+  --model Systran/faster-whisper-large-v3-turbo --langs auto,ca,es \
+  --prompt "Bon dia, avui parlem en català." --out fw-turbo-prompt.jsonl
 ```
 
 `--backend faster-whisper --model` takes a Hugging Face id or a local CTranslate2 directory;

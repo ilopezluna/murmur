@@ -60,7 +60,15 @@ To listen to clips in your browser and label them (good / bad with corrected tex
 python3 scripts/review_ui.py --db ./data/murmur.db --golden ./data/golden_set.jsonl --port 8788
 ```
 
-Then benchmark any Whisper model against your golden set with automatic WER scoring:
+For an unbiased benchmark golden set (target: **>= 100 clips**, ~10 minutes of audio across `ca`, `es`, `en`, and `mixed`, plus `clean` / `noisy` / `overlap` conditions), run in **blind mode** so the model's stored transcript is hidden and you transcribe strictly what you hear:
+
+```sh
+python3 scripts/review_ui.py --blind --db ./data/murmur.db --golden ./data/golden_set.jsonl --port 8788
+```
+
+Each speech row requires an explicit `expected_lang` (`ca`, `es`, `en`, or `mixed`), supports an optional `condition` tag (`clean`, `noisy`, `overlap`), and records `blind: true`. Keep `./data/golden_set.jsonl` and all JSONL eval reports out of git (`data/` is git-ignored).
+
+Then benchmark any Whisper model against your golden set with automatic overall, per-language, and per-condition WER scoring:
 
 ```sh
 python3 scripts/eval_clips.py --golden ./data/golden_set.jsonl --model ./models/ggml-large-v3.bin --langs auto,ca,es

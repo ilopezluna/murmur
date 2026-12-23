@@ -29,7 +29,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from eval_clips import wav_stats  # noqa: E402
 
 VALID_VERDICTS = {"good", "bad", "noise"}
-VALID_LANGS = {"ca", "es", "en", "mix", "none", ""}
+VALID_LANGS = {"ca", "es", "en", "mixed", "mix", "none", ""}
+REQUIRED_SPEECH_LANGS = {"ca", "es", "en", "mixed", "mix"}
+VALID_CONDITIONS = {"", "clean", "noisy", "overlap"}
 
 
 class GoldenStore:
@@ -323,6 +325,10 @@ HTML_PAGE = """<!doctype html>
   <main id="list"></main>
 
   <script>
+    const BLIND_MODE = __BLIND_MODE__;
+    if (BLIND_MODE) {
+      document.querySelector("header h1").textContent = "murmur — Golden Set Review (Blind)";
+    }
     let visibleClips = [];
     let summaryStats = { total: 0, good: 0, bad: 0, noise: 0, pending: 0 };
     let activeFilter = "pending";
@@ -342,7 +348,15 @@ HTML_PAGE = """<!doctype html>
         `Revisats: ${reviewed}/${summaryStats.total}  (✓ ${summaryStats.good} bones · ✗ ${summaryStats.bad} dolentes · 🔇 ${summaryStats.noise} soroll · ${summaryStats.pending} pendents)`;
     }
 
-    async function saveReview(clip, verdict, expectedText, expectedLang, statusEl) {
+    async function saveReview(clip, verdict, expectedText, expectedLang, condition, statusEl) {
+      if (verdict !== "noise" && !expectedLang) {
+        statusEl.textContent = "Selecciona idioma!";
+        return;
+      }
+      if (BLIND_MODE && verdict !== "noise" && !expectedText) {
+        statusEl.textContent = "Escriu el text!";
+        return;
+      }
       statusEl.textContent = "Desant...";
       const res = await fetch("/api/review", {
         method: "POST",
@@ -352,10 +366,12 @@ HTML_PAGE = """<!doctype html>
           verdict,
           expected_text: expectedText,
           expected_lang: expectedLang,
+          condition,
         }),
       });
       if (!res.ok) {
-        statusEl.textContent = "Error!";
+        const err = await res.json().catch(() => ({}));
+        statusEl.textContent = err.error || "Error!";
         return;
       }
       clip.review = await res.json();
@@ -408,21 +424,29 @@ HTML_PAGE = """<!doctype html>
         audio.src = `/audio/${encodeURIComponent(clip.clip_id)}`;
         card.appendChild(audio);
 
-        const storedWrap = document.createElement("div");
-        const storedLbl = document.createElement("div");
-        storedLbl.className = "stored-label";
-        storedLbl.textContent = "Transcripció actual (Whisper)";
-        const storedBox = document.createElement("div");
-        storedBox.className = "stored";
-        storedBox.textContent = clip.stored_text || "<buit>";
-        storedWrap.appendChild(storedLbl);
-        storedWrap.appendChild(storedBox);
-        card.appendChild(storedWrap);
+        if (!BLIND_MODE) {
+          const storedWrap = document.createElement("div");
+          const storedLbl = document.createElement("div");
+          storedLbl.className = "stored-label";
+          storedLbl.textContent = "Transcripció actual (Whisper)";
+          const storedBox = document.createElement("div");
+          storedBox.className = "stored";
+          storedBox.textContent = clip.stored_text || "<buit>";
+          storedWrap.appendChild(storedLbl);
+          storedWrap.appendChild(storedBox);
+          card.appendChild(storedWrap);
+        }
 
         const draft = drafts.get(clip.clip_id);
         const textarea = document.createElement("textarea");
-        textarea.placeholder = "Escriu aquí la transcripció correcta (si falla)...";
-        textarea.value = draft?.text ?? (clip.review ? (clip.review.expected_text ?? "") : clip.stored_text);
+        textarea.placeholder = BLIND_MODE
+          ? "Escriu exactament el que escoltes..."
+          : "Escriu aquí la transcripció correcta (si falla)...";
+        textarea.value = draft?.text ?? (
+          clip.review
+            ? (clip.review.expected_text ?? "")
+            : (BLIND_MODE ? "" : clip.stored_text)
+        );
         card.appendChild(textarea);
 
         const controls = document.createElement("div");
@@ -433,23 +457,44 @@ HTML_PAGE = """<!doctype html>
 
         const langSelect = document.createElement("select");
         for (const [val, label] of [
+          ["", "Idioma (obligatori)..."],
           ["ca", "Idioma: ca"],
           ["es", "Idioma: es"],
           ["en", "Idioma: en"],
-          ["mix", "Idioma: mix"],
-          ["none", "Sense parla"],
+          ["mixed", "Idioma: mixed"],
         ]) {
           const opt = document.createElement("option");
           opt.value = val;
           opt.textContent = label;
           langSelect.appendChild(opt);
         }
-        langSelect.value = draft?.lang ?? (clip.review?.expected_lang || "ca");
+        const initialLang = draft?.lang ?? (clip.review?.expected_lang || "");
+        langSelect.value = initialLang === "mix" ? "mixed" : (initialLang === "none" ? "" : initialLang);
         left.appendChild(langSelect);
 
-        const saveDraft = () => drafts.set(clip.clip_id, { text: textarea.value, lang: langSelect.value });
+        const condSelect = document.createElement("select");
+        for (const [val, label] of [
+          ["", "Condició (opcional)"],
+          ["clean", "Condició: clean"],
+          ["noisy", "Condició: noisy"],
+          ["overlap", "Condició: overlap"],
+        ]) {
+          const opt = document.createElement("option");
+          opt.value = val;
+          opt.textContent = label;
+          condSelect.appendChild(opt);
+        }
+        condSelect.value = draft?.condition ?? (clip.review?.condition || "");
+        left.appendChild(condSelect);
+
+        const saveDraft = () => drafts.set(clip.clip_id, {
+          text: textarea.value,
+          lang: langSelect.value,
+          condition: condSelect.value,
+        });
         textarea.addEventListener("input", saveDraft);
         langSelect.addEventListener("change", saveDraft);
+        condSelect.addEventListener("change", saveDraft);
 
         const statusEl = document.createElement("span");
         statusEl.className = "saved-msg";
@@ -458,25 +503,42 @@ HTML_PAGE = """<!doctype html>
         const right = document.createElement("div");
         right.className = "btn-group";
 
-        const btnGood = document.createElement("button");
-        btnGood.className = "action good";
-        btnGood.textContent = "✓ Bona";
-        btnGood.onclick = () =>
-          saveReview(clip, "good", textarea.value.trim() || clip.stored_text, langSelect.value, statusEl);
+        if (BLIND_MODE) {
+          const btnSave = document.createElement("button");
+          btnSave.className = "action good";
+          btnSave.textContent = "✓ Desar transcripció";
+          btnSave.onclick = () =>
+            saveReview(clip, "good", textarea.value.trim(), langSelect.value, condSelect.value, statusEl);
+          right.appendChild(btnSave);
+        } else {
+          const btnGood = document.createElement("button");
+          btnGood.className = "action good";
+          btnGood.textContent = "✓ Bona";
+          btnGood.onclick = () =>
+            saveReview(
+              clip,
+              "good",
+              textarea.value.trim() || clip.stored_text,
+              langSelect.value,
+              condSelect.value,
+              statusEl,
+            );
 
-        const btnBad = document.createElement("button");
-        btnBad.className = "action bad";
-        btnBad.textContent = "✗ Dolenta (desar correcció)";
-        btnBad.onclick = () =>
-          saveReview(clip, "bad", textarea.value.trim(), langSelect.value, statusEl);
+          const btnBad = document.createElement("button");
+          btnBad.className = "action bad";
+          btnBad.textContent = "✗ Dolenta (desar correcció)";
+          btnBad.onclick = () =>
+            saveReview(clip, "bad", textarea.value.trim(), langSelect.value, condSelect.value, statusEl);
+
+          right.appendChild(btnGood);
+          right.appendChild(btnBad);
+        }
 
         const btnNoise = document.createElement("button");
         btnNoise.className = "action noise";
         btnNoise.textContent = "🔇 Soroll";
-        btnNoise.onclick = () => saveReview(clip, "noise", "", "none", statusEl);
+        btnNoise.onclick = () => saveReview(clip, "noise", "", "none", condSelect.value, statusEl);
 
-        right.appendChild(btnGood);
-        right.appendChild(btnBad);
         right.appendChild(btnNoise);
 
         controls.appendChild(left);
@@ -528,9 +590,10 @@ def parse_byte_range(range_header: str, total: int) -> tuple[int, int] | None:
     return (start, min(end, total - 1))
 
 
-def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path, port: int):
+def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path, port: int, blind: bool = False):
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
     allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+    rendered_html = HTML_PAGE.replace("__BLIND_MODE__", "true" if blind else "false").encode("utf-8")
 
     class ReviewHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
@@ -565,12 +628,11 @@ def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path, port: int):
                 return
             parsed = urlparse(self.path)
             if parsed.path == "/":
-                body = HTML_PAGE.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Length", str(len(rendered_html)))
                 self.end_headers()
-                self.wfile.write(body)
+                self.wfile.write(rendered_html)
                 return
 
             if parsed.path == "/api/clips":
@@ -605,6 +667,8 @@ def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path, port: int):
                         or (verdict == filter_mode)
                     )
                     if matches and len(enriched) < limit:
+                        if blind:
+                            clip["stored_text"] = ""
                         clip["audio"] = wav_stats(wav_path)
                         clip["review"] = review
                         enriched.append(clip)
@@ -675,31 +739,53 @@ def make_handler(db_path: Path, golden: GoldenStore, base_dir: Path, port: int):
             verdict = str(payload.get("verdict", "")).strip()
             expected_text = str(payload.get("expected_text", "")).strip()
             expected_lang = str(payload.get("expected_lang", "")).strip()
+            condition = str(payload.get("condition", "") or "").strip()
 
             if verdict not in VALID_VERDICTS:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid verdict"})
                 return
-            if expected_lang not in VALID_LANGS:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid expected_lang"})
+            if condition not in VALID_CONDITIONS:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid condition"})
                 return
+            if verdict == "noise":
+                expected_lang = expected_lang or "none"
+                if expected_lang not in VALID_LANGS:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid expected_lang"})
+                    return
+            else:
+                if expected_lang not in REQUIRED_SPEECH_LANGS:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "expected_lang is required (ca, es, en, mixed)"},
+                    )
+                    return
+                if blind and not expected_text:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "expected_text is required in blind mode"},
+                    )
+                    return
 
             clip = lookup_clip(db_path, clip_id)
             if clip is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "clip not found"})
                 return
 
-            saved = golden.upsert(
-                {
-                    "clip_id": clip["clip_id"],
-                    "file_path": clip["file_path"],
-                    "recorded_at": clip["recorded_at"],
-                    "stored_text": clip["stored_text"],
-                    "verdict": verdict,
-                    "expected_text": expected_text,
-                    "expected_lang": expected_lang,
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }
-            )
+            record: dict[str, object] = {
+                "clip_id": clip["clip_id"],
+                "file_path": clip["file_path"],
+                "recorded_at": clip["recorded_at"],
+                "stored_text": clip["stored_text"],
+                "verdict": verdict,
+                "expected_text": expected_text,
+                "expected_lang": expected_lang,
+                "blind": blind,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if condition:
+                record["condition"] = condition
+
+            saved = golden.upsert(record)
             self._send_json(HTTPStatus.OK, saved)
 
     return ReviewHandler
@@ -715,6 +801,11 @@ def main() -> int:
         help="Output JSONL golden set path",
     )
     parser.add_argument("--port", type=int, default=8788, help="Local port on 127.0.0.1 (default: 8788)")
+    parser.add_argument(
+        "--blind",
+        action="store_true",
+        help="Hide stored/model transcripts so reviewers transcribe independently",
+    )
     args = parser.parse_args()
 
     if not args.db.exists():
@@ -722,9 +813,10 @@ def main() -> int:
         return 1
 
     golden = GoldenStore(args.golden)
-    handler = make_handler(args.db.resolve(), golden, Path.cwd(), args.port)
+    handler = make_handler(args.db.resolve(), golden, Path.cwd(), args.port, blind=args.blind)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
-    print(f"murmur review UI listening on http://127.0.0.1:{args.port}")
+    mode = "blind" if args.blind else "review"
+    print(f"murmur review UI ({mode}) listening on http://127.0.0.1:{args.port}")
     print(f"  db:     {args.db.resolve()}")
     print(f"  golden: {args.golden.resolve()}")
     try:
