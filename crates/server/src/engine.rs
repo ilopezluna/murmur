@@ -67,7 +67,7 @@ pub struct Turn {
     pub text: String,
     pub language: Option<String>,
     pub language_probability: Option<f32>,
-    pub embedding: Option<Embedding>,
+    pub embedding: Embedding,
 }
 
 /// Structured output returned by [`Engine::process`] (`schema_version` = 1).
@@ -77,6 +77,20 @@ pub struct EngineOutput {
     pub audio: AudioInfo,
     pub is_speech: bool,
     pub turns: Vec<Turn>,
+}
+
+fn validate_embedding(embedding: &[f32]) -> Result<(), PipelineError> {
+    if embedding.is_empty() {
+        return Err(PipelineError::Embedding(
+            "embedder returned an empty embedding".to_string(),
+        ));
+    }
+    if embedding.iter().any(|v| !v.is_finite()) {
+        return Err(PipelineError::Embedding(
+            "embedder returned a non-finite value in embedding".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Stateless audio processing boundary: raw audio bytes in -> structured data out.
@@ -162,6 +176,7 @@ where
                     continue;
                 }
                 let embedding = self.embedder.extract_embedding(slice)?;
+                validate_embedding(&embedding)?;
                 turns.push(Turn {
                     start_secs: window_offset_secs,
                     end_secs: window_offset_secs + window_duration,
@@ -169,7 +184,7 @@ where
                     text: trimmed.to_string(),
                     language: res.language,
                     language_probability: res.language_probability,
-                    embedding: Some(embedding),
+                    embedding,
                 });
                 continue;
             }
@@ -200,6 +215,7 @@ where
                     continue;
                 }
                 let embedding = self.embedder.extract_embedding(turn_slice)?;
+                validate_embedding(&embedding)?;
                 turns.push(Turn {
                     start_secs: window_offset_secs + turn.start_secs,
                     end_secs: window_offset_secs + turn.end_secs,
@@ -207,7 +223,7 @@ where
                     text: trimmed.to_string(),
                     language: res.language,
                     language_probability: res.language_probability,
-                    embedding: Some(embedding),
+                    embedding,
                 });
             }
         }
@@ -313,7 +329,7 @@ mod tests {
                     text: "The quick brown fox jumps over the lazy dog.".to_string(),
                     language: Some("en".to_string()),
                     language_probability: Some(0.875),
-                    embedding: Some(vec![0.5, 0.25, -0.5]),
+                    embedding: vec![0.5, 0.25, -0.5],
                 },
                 Turn {
                     start_secs: 1.25,
@@ -322,7 +338,7 @@ mod tests {
                     text: "A synthetic second turn for contract testing.".to_string(),
                     language: Some("en".to_string()),
                     language_probability: None,
-                    embedding: None,
+                    embedding: vec![-0.25, 0.5, 0.75],
                 },
             ],
         };
@@ -404,5 +420,82 @@ mod tests {
         assert!(!out.is_speech);
         assert!(out.turns.is_empty());
         assert!((out.audio.duration_secs - 0.5).abs() < 1e-4);
+    }
+
+    fn make_speech_wav() -> Vec<u8> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: TARGET_SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        {
+            let mut writer = hound::WavWriter::new(&mut buf, spec).unwrap();
+            for i in 0..8_000 {
+                let t = i as f32 / TARGET_SAMPLE_RATE as f32;
+                let s = (0.25 * (2.0 * std::f32::consts::PI * 330.0 * t).sin() * i16::MAX as f32)
+                    as i16;
+                writer.write_sample(s).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    struct FixedTranscriber;
+    impl Transcriber for FixedTranscriber {
+        fn transcribe(&self, _pcm_16khz: &[f32]) -> Result<String, PipelineError> {
+            Ok("Synthetic speech turn.".to_string())
+        }
+    }
+
+    struct FixedEmbedder(Embedding);
+    impl SpeakerEmbedder for FixedEmbedder {
+        fn extract_embedding(&self, _pcm_16khz: &[f32]) -> Result<Embedding, PipelineError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn in_process_engine_rejects_empty_embedding() {
+        let engine = InProcessEngine::new(
+            WholeClipVad::default(),
+            FixedTranscriber,
+            FixedEmbedder(vec![]),
+        );
+        let err = engine
+            .process(EngineInput {
+                audio_bytes: make_speech_wav(),
+                content_type: Some("audio/wav".to_string()),
+                options: EngineOptions::default(),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, PipelineError::Embedding(_)),
+            "expected PipelineError::Embedding, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn in_process_engine_rejects_non_finite_embedding() {
+        for bad in [vec![0.5, f32::NAN, 0.25], vec![0.5, f32::INFINITY, 0.25]] {
+            let engine = InProcessEngine::new(
+                WholeClipVad::default(),
+                FixedTranscriber,
+                FixedEmbedder(bad),
+            );
+            let err = engine
+                .process(EngineInput {
+                    audio_bytes: make_speech_wav(),
+                    content_type: Some("audio/wav".to_string()),
+                    options: EngineOptions::default(),
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, PipelineError::Embedding(_)),
+                "expected PipelineError::Embedding, got {err:?}"
+            );
+        }
     }
 }

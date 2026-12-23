@@ -317,13 +317,7 @@ async fn upload_clip(
     let mut offsets: Vec<(Option<f32>, Option<f32>)> = Vec::with_capacity(output.turns.len());
     let mut languages: Vec<Option<String>> = Vec::with_capacity(output.turns.len());
     for turn in output.turns {
-        let embedding = turn
-            .embedding
-            .filter(|emb| !emb.is_empty())
-            .ok_or_else(|| {
-                PipelineError::Embedding("engine returned turn without embedding".to_string())
-            })?;
-        items.push((turn.text, embedding));
+        items.push((turn.text, turn.embedding));
         offsets.push((Some(turn.start_secs), Some(turn.end_secs)));
         languages.push(turn.language);
     }
@@ -1256,7 +1250,7 @@ mod tests {
                 text: "Synthetic turn stored via engine boundary.".to_string(),
                 language: Some("ca".to_string()),
                 language_probability: Some(0.875),
-                embedding: Some(vec![1.0, 0.0, 0.0]),
+                embedding: vec![1.0, 0.0, 0.0],
             }],
         }));
         let app = router(test_state_with_engine(dir.path().join("clips"), fake));
@@ -1355,7 +1349,7 @@ mod tests {
                     text: "First speaker synthetic turn.".to_string(),
                     language: Some("en".to_string()),
                     language_probability: Some(0.875),
-                    embedding: Some(vec![1.0, 0.0, 0.0]),
+                    embedding: vec![1.0, 0.0, 0.0],
                 },
                 Turn {
                     start_secs: 1.0,
@@ -1364,7 +1358,7 @@ mod tests {
                     text: "Second speaker synthetic turn.".to_string(),
                     language: Some("en".to_string()),
                     language_probability: Some(0.875),
-                    embedding: Some(vec![0.0, 1.0, 0.0]),
+                    embedding: vec![0.0, 1.0, 0.0],
                 },
             ],
         }));
@@ -1405,7 +1399,7 @@ mod tests {
                 text: "Synthetic Spanish sentence.".to_string(),
                 language: Some("es".to_string()),
                 language_probability: Some(0.875),
-                embedding: Some(vec![1.0, 0.0, 0.0]),
+                embedding: vec![1.0, 0.0, 0.0],
             }],
         }));
         let app = router(test_state_with_engine(

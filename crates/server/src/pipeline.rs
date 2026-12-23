@@ -1519,21 +1519,14 @@ where
             output
                 .turns
                 .into_iter()
-                .map(|t| {
-                    let embedding = t.embedding.ok_or_else(|| {
-                        PipelineError::Embedding(
-                            "engine returned turn without embedding".to_string(),
-                        )
-                    })?;
-                    Ok(ExtractedSegment {
-                        text: t.text,
-                        embedding,
-                        start_secs: Some(t.start_secs),
-                        end_secs: Some(t.end_secs),
-                        language: t.language,
-                    })
+                .map(|t| ExtractedSegment {
+                    text: t.text,
+                    embedding: t.embedding,
+                    start_secs: Some(t.start_secs),
+                    end_secs: Some(t.end_secs),
+                    language: t.language,
                 })
-                .collect::<Result<Vec<_>, PipelineError>>()?
+                .collect()
         } else {
             Vec::new()
         };

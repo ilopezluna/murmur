@@ -43,7 +43,7 @@ This document defines the stateless boundary between the **audio processing engi
 
 ### Field semantics & invariants
 
-- `schema_version`: integer, currently `1`.
+- `schema_version`: integer, currently `1` (kept at `1` while the engine is still only in-process and has no external consumer).
 - `audio`:
   - `duration_secs` (`f32`): decoded clip duration in seconds (16 kHz mono).
   - `rms` (`f32`): whole-clip root-mean-square amplitude over normalized `[-1.0, 1.0]` samples.
@@ -57,7 +57,7 @@ This document defines the stateless boundary between the **audio processing engi
   - `text` (`string`): trimmed transcript text for the turn. Turns whose transcription yields empty/whitespace-only text are omitted.
   - `language` (`"ca"` | `"es"` | `"en"` | `null`): resolved ISO-639-1 language code for the turn, or `null` if the active backend does not report language.
   - `language_probability` (`f32` | `null`): confidence in `[0.0, 1.0]` for the detected language when reported by the backend, otherwise `null`.
-  - `embedding` (`f32[]` | `null`): fixed-dimension voice embedding for this turn, or `null` if unavailable.
+  - `embedding` (`f32[]`): fixed-dimension voice embedding for this turn, never `null`. Must be non-empty, every value must be finite (no `NaN` or `±inf`), and the dimension must be constant for a given engine configuration.
 - **Diarization rules**:
   - Overlapping diarized turns are resolved in favor of the longer turn.
   - Turns shorter than the minimum turn duration (`0.5` s) are dropped.
@@ -96,4 +96,3 @@ This document defines the stateless boundary between the **audio processing engi
 - **Non-sidecar transcribers (`whisper-cli`, `whisper-server`)**: These legacy backends currently enforce `allowed_languages` (retrying with the primary language on drift) but do not yet consume `language_hint` or report `language` / `language_probability` in their `Transcriber` implementation; they return `language: null` and `language_probability: null`, preserving existing behaviour.
 - **Turn-to-turn hint propagation within a single diarized clip**: Inside `InProcessEngine`, when a single clip is split into multiple diarized turns, the resolved language of turn `i` is passed as the `language_hint` for turn `i + 1` within the same `process` call (with no state retained across calls). This preserves exact pre-refactor behaviour for multi-turn clips while keeping the engine stateless across clips.
 - **Empty-text turns and language history**: Turns whose transcription is empty/whitespace-only are omitted from `turns` per the contract, so they do not refresh the server's `last_language` history.
-- **Turns with `embedding: null`**: While the v1 contract permits `embedding: null` when an embedder is unavailable, the current server's `SpeakerRegistry` requires a non-empty embedding per stored segment and returns an error if a turn has `embedding: null` (all `InProcessEngine` embedders currently return a non-empty vector).

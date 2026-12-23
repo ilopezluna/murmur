@@ -23,7 +23,7 @@
       "text": "A synthetic second turn for contract testing.",
       "language": "en",
       "language_probability": null,
-      "embedding": null
+      "embedding": [-0.25, 0.5, 0.75]
     }
   ]
 }
