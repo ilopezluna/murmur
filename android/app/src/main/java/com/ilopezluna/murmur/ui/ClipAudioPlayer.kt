@@ -12,23 +12,24 @@ class ClipAudioPlayer {
 
     fun play(file: File, onComplete: () -> Unit, onError: (String) -> Unit) {
         stop()
+        val mp = MediaPlayer()
+        player = mp
+        activeFile = file
         try {
-            val mp = MediaPlayer().apply {
+            mp.apply {
                 setDataSource(file.absolutePath)
                 setOnCompletionListener {
-                    stop()
+                    this@ClipAudioPlayer.stop()
                     onComplete()
                 }
                 setOnErrorListener { _, what, extra ->
-                    stop()
+                    this@ClipAudioPlayer.stop()
                     onError("Playback error ($what/$extra)")
                     true
                 }
                 prepare()
                 start()
             }
-            player = mp
-            activeFile = file
         } catch (t: Throwable) {
             stop()
             onError(t.message ?: "Failed to play clip")

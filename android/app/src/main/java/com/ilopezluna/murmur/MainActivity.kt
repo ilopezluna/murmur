@@ -34,6 +34,7 @@ import com.ilopezluna.murmur.ui.LabelSpeakerDialog
 import com.ilopezluna.murmur.ui.LabelTarget
 import com.ilopezluna.murmur.ui.TimelineScreen
 import kotlinx.coroutines.launch
+import java.time.LocalDate
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -59,6 +60,8 @@ private fun MurmurApp() {
     val prefs = remember { context.getSharedPreferences("murmur_prefs", 0) }
 
     var activeTab by remember { mutableStateOf(AppTab.DAY) }
+    var selectedDate by remember { mutableStateOf(LocalDate.now()) }
+    var selectedConversationKey by remember { mutableStateOf<String?>(null) }
     var serverUrl by remember { mutableStateOf(prefs.getString("server_url", "https://your-mac.ts.net") ?: "") }
     var apiToken by remember { mutableStateOf(prefs.getString("api_token", "") ?: "") }
     var capturing by remember { mutableStateOf(CaptureService.isCapturing.get()) }
@@ -149,6 +152,10 @@ private fun MurmurApp() {
                     api = api,
                     serverUrl = serverUrl,
                     apiToken = apiToken,
+                    selectedDate = selectedDate,
+                    onSelectedDateChange = { selectedDate = it },
+                    selectedConversationKey = selectedConversationKey,
+                    onSelectedConversationKeyChange = { selectedConversationKey = it },
                     refreshSignal = dayRefreshSignal,
                     onStatusChange = { statusText = it },
                     onRequestLabel = { labelingTarget = it },

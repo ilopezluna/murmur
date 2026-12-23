@@ -1,6 +1,7 @@
 package com.ilopezluna.murmur.ui
 
 import android.app.DatePickerDialog
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,6 +46,10 @@ fun DayScreen(
     api: MurmurApiClient,
     serverUrl: String,
     apiToken: String,
+    selectedDate: LocalDate,
+    onSelectedDateChange: (LocalDate) -> Unit,
+    selectedConversationKey: String?,
+    onSelectedConversationKeyChange: (String?) -> Unit,
     refreshSignal: Int,
     onStatusChange: (String) -> Unit,
     onRequestLabel: (LabelTarget) -> Unit,
@@ -55,18 +60,28 @@ fun DayScreen(
     val zoneId = remember { ZoneId.systemDefault() }
     val audioPlayer = remember { ClipAudioPlayer() }
 
-    var selectedDate by remember { mutableStateOf(LocalDate.now()) }
     var rows by remember { mutableStateOf<List<ConversationSummaryRow>>(emptyList()) }
-    var selectedConversationKey by remember { mutableStateOf<String?>(null) }
+    var loadedDate by remember { mutableStateOf<LocalDate?>(null) }
     var isRefreshing by remember { mutableStateOf(false) }
     var playingClipId by remember { mutableStateOf<String?>(null) }
     var loadSeq by remember { mutableStateOf(0) }
+    var playbackSeq by remember { mutableStateOf(0) }
+
+    fun stopPlayback() {
+        playbackSeq += 1
+        audioPlayer.stop()
+        playingClipId = null
+    }
 
     DisposableEffect(Unit) {
-        onDispose { audioPlayer.stop() }
+        onDispose { stopPlayback() }
     }
 
     fun loadDay(date: LocalDate) {
+        if (loadedDate != date) {
+            rows = emptyList()
+            loadedDate = date
+        }
         if (apiToken.isBlank()) {
             rows = emptyList()
             return
@@ -101,36 +116,48 @@ fun DayScreen(
     }
 
     if (activeConversation != null) {
+        val closeDetail = {
+            stopPlayback()
+            onSelectedConversationKeyChange(null)
+        }
+        BackHandler(onBack = closeDetail)
         ConversationDetailView(
             conversation = activeConversation,
             zoneId = zoneId,
             playingClipId = playingClipId,
-            onBack = {
-                audioPlayer.stop()
-                playingClipId = null
-                selectedConversationKey = null
-            },
+            onBack = closeDetail,
             onPlayToggle = { clipId ->
                 if (playingClipId == clipId) {
-                    audioPlayer.stop()
-                    playingClipId = null
+                    stopPlayback()
                 } else {
+                    val reqId = ++playbackSeq
+                    audioPlayer.stop()
                     playingClipId = clipId
                     scope.launch {
                         api.downloadClipAudio(serverUrl, apiToken, clipId, context.cacheDir)
                             .onSuccess { file ->
+                                if (reqId != playbackSeq) {
+                                    file.delete()
+                                    return@onSuccess
+                                }
                                 audioPlayer.play(
                                     file = file,
-                                    onComplete = { playingClipId = null },
+                                    onComplete = {
+                                        if (reqId == playbackSeq) playingClipId = null
+                                    },
                                     onError = { msg ->
-                                        playingClipId = null
-                                        onStatusChange(msg)
+                                        if (reqId == playbackSeq) {
+                                            playingClipId = null
+                                            onStatusChange(msg)
+                                        }
                                     },
                                 )
                             }
                             .onFailure { err ->
-                                playingClipId = null
-                                onStatusChange(err.message ?: "Audio download failed")
+                                if (reqId == playbackSeq) {
+                                    playingClipId = null
+                                    onStatusChange(err.message ?: "Audio download failed")
+                                }
                             }
                     }
                 }
@@ -149,8 +176,8 @@ fun DayScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             OutlinedButton(onClick = {
-                selectedDate = selectedDate.minusDays(1)
-                selectedConversationKey = null
+                onSelectedDateChange(selectedDate.minusDays(1))
+                onSelectedConversationKeyChange(null)
             }) {
                 Text("< Prev")
             }
@@ -159,8 +186,8 @@ fun DayScreen(
                 DatePickerDialog(
                     context,
                     { _, year, month, dayOfMonth ->
-                        selectedDate = LocalDate.of(year, month + 1, dayOfMonth)
-                        selectedConversationKey = null
+                        onSelectedDateChange(LocalDate.of(year, month + 1, dayOfMonth))
+                        onSelectedConversationKeyChange(null)
                     },
                     selectedDate.year,
                     selectedDate.monthValue - 1,
@@ -172,8 +199,8 @@ fun DayScreen(
 
             OutlinedButton(
                 onClick = {
-                    selectedDate = selectedDate.plusDays(1)
-                    selectedConversationKey = null
+                    onSelectedDateChange(selectedDate.plusDays(1))
+                    onSelectedConversationKeyChange(null)
                 },
                 enabled = selectedDate < LocalDate.now(),
             ) {
@@ -212,7 +239,7 @@ fun DayScreen(
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { selectedConversationKey = row.key },
+                                .clickable { onSelectedConversationKeyChange(row.key) },
                         ) {
                             Column(Modifier.padding(12.dp)) {
                                 Row(
