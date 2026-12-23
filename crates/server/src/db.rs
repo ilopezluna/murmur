@@ -863,4 +863,39 @@ mod tests {
             .collect();
         assert_eq!(page2, vec!["First"]);
     }
+
+    #[test]
+    fn persists_segment_embeddings_for_single_and_batch_inserts() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let mut registry = store.load_registry().unwrap();
+        let now = Utc::now();
+
+        store
+            .record_segment(&mut registry, "Single", vec![0.6, 0.8, 0.0], None, now)
+            .unwrap();
+        store
+            .record_clip_batch(
+                &mut registry,
+                Some("clip-emb-1"),
+                None,
+                &[("Batch".to_string(), vec![0.0, 0.0, 1.0])],
+                now,
+            )
+            .unwrap();
+
+        let mut stmt = store
+            .conn
+            .prepare("SELECT text, embedding_json FROM segments ORDER BY id ASC")
+            .unwrap();
+        let rows: Vec<(String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        let e1: Vec<f32> = serde_json::from_str(rows[0].1.as_deref().unwrap()).unwrap();
+        let e2: Vec<f32> = serde_json::from_str(rows[1].1.as_deref().unwrap()).unwrap();
+        assert_eq!(e1, vec![0.6, 0.8, 0.0]);
+        assert_eq!(e2, vec![0.0, 0.0, 1.0]);
+    }
 }

@@ -12,6 +12,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import math
 import sqlite3
@@ -93,18 +94,26 @@ def evaluate_thresholds(same: list[float], diff: list[float]) -> dict[str, objec
     if not same or not diff:
         raise ValueError("need at least one same-speaker pair and one different-speaker pair")
 
-    candidates = sorted(set(same + diff + [round(i * 0.01, 2) for i in range(-100, 101)]))
+    same_sorted = sorted(same)
+    diff_sorted = sorted(diff)
+    n_same = len(same_sorted)
+    n_diff = len(diff_sorted)
+
+    # Evaluate on a 0.005-step grid plus exact rounded-to-4dp scores so printed `.4f`
+    # thresholds match the reported FAR/FRR rates while staying O(P log P).
+    candidates = sorted(
+        {round(s, 4) for s in same_sorted}
+        | {round(s, 4) for s in diff_sorted}
+        | {round(i * 0.01, 4) for i in range(-100, 101)}
+    )
     best_min_err = (float("inf"), 0.0, 0, 0)  # (fa+fr, threshold, fa, fr)
     best_eer = (float("inf"), 0.0, 0.0)      # (|far-frr|, eer, threshold)
     far_1_pct: tuple[float, float, float] | None = None  # (threshold, far, frr)
     far_5_pct: tuple[float, float, float] | None = None
 
-    n_same = len(same)
-    n_diff = len(diff)
-
     for thr in candidates:
-        fa = sum(1 for s in diff if s >= thr)
-        fr = sum(1 for s in same if s < thr)
+        fa = n_diff - bisect.bisect_left(diff_sorted, thr)
+        fr = bisect.bisect_left(same_sorted, thr)
         far = fa / n_diff
         frr = fr / n_same
 
@@ -123,8 +132,8 @@ def evaluate_thresholds(same: list[float], diff: list[float]) -> dict[str, objec
     return {
         "same_count": n_same,
         "diff_count": n_diff,
-        "same_mean": statistics.mean(same),
-        "diff_mean": statistics.mean(diff),
+        "same_mean": statistics.mean(same_sorted),
+        "diff_mean": statistics.mean(diff_sorted),
         "min_error_threshold": best_min_err[1],
         "min_error_fa": best_min_err[2],
         "min_error_fr": best_min_err[3],
@@ -185,18 +194,18 @@ def print_report(items: list[tuple[str, list[float]]]) -> int:
 
     print("\n=== Threshold Metrics ===")
     print(
-        f"  min(FA+FR): threshold={metrics['min_error_threshold']:.2f} "
+        f"  min(FA+FR): threshold={metrics['min_error_threshold']:.4f} "
         f"(FA={metrics['min_error_fa']}, FR={metrics['min_error_fr']})"
     )
-    print(f"  EER:        {metrics['eer'] * 100.0:.2f}% at threshold={metrics['eer_threshold']:.2f}")
+    print(f"  EER:        {metrics['eer'] * 100.0:.2f}% at threshold={metrics['eer_threshold']:.4f}")
     if metrics["far_1_pct"] is not None:
         thr, far, frr = metrics["far_1_pct"]  # type: ignore[misc]
-        print(f"  <=1% FAR:   threshold={thr:.2f} (FAR={far * 100:.2f}%, FRR={frr * 100:.2f}%)")
+        print(f"  <=1% FAR:   threshold={thr:.4f} (FAR={far * 100:.2f}%, FRR={frr * 100:.2f}%)")
     else:
         print("  <=1% FAR:   n/a")
     if metrics["far_5_pct"] is not None:
         thr, far, frr = metrics["far_5_pct"]  # type: ignore[misc]
-        print(f"  <=5% FAR:   threshold={thr:.2f} (FAR={far * 100:.2f}%, FRR={frr * 100:.2f}%)")
+        print(f"  <=5% FAR:   threshold={thr:.4f} (FAR={far * 100:.2f}%, FRR={frr * 100:.2f}%)")
     else:
         print("  <=5% FAR:   n/a")
     return 0
