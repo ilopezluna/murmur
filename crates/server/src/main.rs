@@ -21,12 +21,13 @@ use crate::embedder::{
     ONNX_DEFAULT_MATCH_THRESHOLD, ONNX_DEFAULT_SUGGESTION_THRESHOLD, OnnxSpeakerEmbedder,
 };
 use crate::pipeline::{
-    PipelineError, PipelineProcessor, SpeakerEmbedder, Transcriber, WhisperCliTranscriber,
-    WhisperServerTranscriber, WholeClipVad, parse_allowed_languages,
+    HttpAsrTranscriber, PipelineError, PipelineProcessor, SpeakerEmbedder, Transcriber,
+    WhisperCliTranscriber, WhisperServerTranscriber, WholeClipVad, parse_allowed_languages,
 };
 
-/// Selects between a persistent `whisper-server` HTTP daemon and per-clip `whisper-cli`.
+/// Selects between the local Python ASR sidecar, persistent `whisper-server`, and per-clip `whisper-cli`.
 enum ServerTranscriber {
+    AsrSidecar(HttpAsrTranscriber),
     Cli(WhisperCliTranscriber),
     Http(WhisperServerTranscriber),
 }
@@ -34,6 +35,7 @@ enum ServerTranscriber {
 impl Transcriber for ServerTranscriber {
     fn transcribe(&self, pcm_16khz: &[f32]) -> Result<String, PipelineError> {
         match self {
+            ServerTranscriber::AsrSidecar(asr) => asr.transcribe(pcm_16khz),
             ServerTranscriber::Cli(cli) => cli.transcribe(pcm_16khz),
             ServerTranscriber::Http(http) => http.transcribe(pcm_16khz),
         }
@@ -98,6 +100,10 @@ fn main() {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let asr_url = std::env::var("MURMUR_ASR_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let whisper_server_url = std::env::var("MURMUR_WHISPER_SERVER_URL")
         .ok()
         .map(|s| s.trim().to_string())
@@ -105,14 +111,21 @@ fn main() {
 
     // Build transcriber (including reqwest::blocking::Client) outside the Tokio runtime so
     // its internal runtime never panics on construction or drop.
-    let transcriber = match whisper_server_url {
-        Some(url) => ServerTranscriber::Http(
+    // Priority: MURMUR_ASR_URL (Python sidecar) > MURMUR_WHISPER_SERVER_URL > whisper-cli.
+    let transcriber = match (asr_url, whisper_server_url) {
+        (Some(url), _) => ServerTranscriber::AsrSidecar(
+            HttpAsrTranscriber::new(url)
+                .expect("invalid MURMUR_ASR_URL")
+                .with_allowed_languages(allowed_languages)
+                .with_initial_prompt(initial_prompt),
+        ),
+        (None, Some(url)) => ServerTranscriber::Http(
             WhisperServerTranscriber::new(url)
                 .expect("invalid MURMUR_WHISPER_SERVER_URL")
                 .with_allowed_languages(allowed_languages)
                 .with_initial_prompt(initial_prompt),
         ),
-        None => ServerTranscriber::Cli(
+        (None, None) => ServerTranscriber::Cli(
             WhisperCliTranscriber::new(model_path)
                 .with_vad_model(vad_model_path)
                 .with_allowed_languages(allowed_languages)

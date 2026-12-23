@@ -39,7 +39,21 @@ MURMUR_WHISPER_MODEL=./models/ggml-large-v3-turbo.bin \
 Optional:
 - `MURMUR_SPEAKER_MODEL=./models/wespeaker_en_voxceleb_CAM++.onnx`: enables local ONNX speaker embeddings (download from `https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus/resolve/main/voxceleb_CAM%2B%2B.onnx`). Without it, a placeholder embedder is used and all speakers collapse into `Unknown #1`.
 - `MURMUR_SPEAKER_MATCH_THRESHOLD` / `MURMUR_SPEAKER_SUGGESTION_THRESHOLD`: override cosine-similarity thresholds (default `0.55` / `0.40` with ONNX speaker model).
+- `MURMUR_ASR_URL=http://127.0.0.1:8090`: sends clips to the local Python `faster-whisper` ASR sidecar (takes priority over `MURMUR_WHISPER_SERVER_URL` and `MURMUR_WHISPER_MODEL`; when unset, the existing `whisper-server` / `whisper-cli` paths remain active).
 - `MURMUR_WHISPER_SERVER_URL=http://127.0.0.1:8080`: sends clips to a persistent `whisper-server` daemon (keeps the model loaded in RAM/Metal for sub-second transcription instead of reloading `whisper-cli` per clip). Start it with `whisper-server -m ./models/ggml-large-v3-turbo.bin --port 8080 -bs 5`.
+
+#### Optional: Python ASR Sidecar (`faster-whisper`)
+
+Run the local sidecar (bound strictly to `127.0.0.1`) to use any `faster-whisper` / CTranslate2 model:
+
+```sh
+python3 -m venv .venv-sidecar && source .venv-sidecar/bin/activate
+pip install -r sidecar/requirements.txt
+MURMUR_ASR_MODEL=Systran/faster-whisper-large-v3-turbo \
+  uvicorn asr_server:app --app-dir sidecar --host 127.0.0.1 --port 8090
+```
+
+Then start `murmur-server` with `MURMUR_ASR_URL=http://127.0.0.1:8090`.
 - `MURMUR_WHISPER_LANGUAGES=ca,es,en` (default): restricts auto-detected languages to this allow-list (re-transcribing with the first/primary language if `-l auto` drifts outside it). Set a single code (e.g. `ca`) to force that language directly.
 - `MURMUR_WHISPER_PROMPT`: optional initial vocabulary/orthography prompt passed to Whisper.
 - `MURMUR_VAD_MODEL=./models/ggml-silero-v6.2.0.bin`: enables `whisper-cli`'s built-in Silero VAD (`--vad`).
