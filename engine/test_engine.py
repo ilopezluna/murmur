@@ -241,8 +241,9 @@ class MurmurEngineTest(unittest.TestCase):
 
         class FakePipelineObj:
             def __call__(self, path: str, return_embeddings: bool = False):
-                assert return_embeddings is True
-                return FakeAnnotation(), [[1.0, 0.0], [0.0, 1.0]]
+                if return_embeddings:
+                    return FakeAnnotation(), [[1.0, 0.0], [0.0, 1.0]]
+                return FakeAnnotation()
 
         class FakePipelineCls:
             @staticmethod

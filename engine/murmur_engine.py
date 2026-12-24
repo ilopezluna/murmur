@@ -263,6 +263,15 @@ class PyannoteDiarizer:
 
     def load(self) -> Any:
         if self._pipeline is None:
+            try:
+                import torch
+
+                # PyTorch 2.16+ on macOS arm64 crashes in oneDNN LSTM under eval+no_grad with batch_size=1.
+                if hasattr(torch.backends, "mkldnn"):
+                    torch.backends.mkldnn.enabled = False
+            except ImportError:
+                pass
+
             from pyannote.audio import Pipeline
 
             hf_token = (os.environ.get("HF_TOKEN") or "").strip() or None
@@ -292,11 +301,11 @@ class PyannoteDiarizer:
         with tempfile.NamedTemporaryFile(prefix="murmur-diarize-", suffix=".wav", delete=True) as tmp:
             tmp.write(wav_bytes)
             tmp.flush()
-            try:
+            # pyannote.audio 4.x returns DiarizeOutput(speaker_diarization, speaker_embeddings) directly.
+            raw = pipeline(tmp.name)
+            if not isinstance(raw, tuple) and getattr(raw, "speaker_embeddings", None) is None:
+                # pyannote.audio 3.x requires return_embeddings=True to return (annotation, embeddings).
                 raw = pipeline(tmp.name, return_embeddings=True)
-            except TypeError:
-                # pyannote.audio 4.x returns a DiarizeOutput carrying speaker_embeddings directly.
-                raw = pipeline(tmp.name)
 
         if isinstance(raw, tuple) and len(raw) == 2:
             annotation, raw_embeddings = raw
