@@ -68,9 +68,12 @@ object AndroidMediaCodecOpusBackend : OpusCodecBackend {
             var outputDone = false
 
             while (!outputDone) {
+                var fedInput = false
                 if (!inputDone) {
-                    val inIndex = codec.dequeueInputBuffer(TIMEOUT_US)
+                    // Non-blocking dequeue so full input buffers never stall draining Opus output frames.
+                    val inIndex = codec.dequeueInputBuffer(0L)
                     if (inIndex >= 0) {
+                        fedInput = true
                         val inBuf = codec.getInputBuffer(inIndex)
                         if (inBuf != null) {
                             inBuf.clear()
@@ -101,26 +104,33 @@ object AndroidMediaCodecOpusBackend : OpusCodecBackend {
                     }
                 }
 
-                val outIndex = codec.dequeueOutputBuffer(bufferInfo, TIMEOUT_US)
-                when {
-                    outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        if (!muxerStarted) {
-                            trackIndex = muxer.addTrack(codec.outputFormat)
-                            muxer.start()
-                            muxerStarted = true
+                // Drain all ready output packets before looping back to feed more PCM.
+                var outputTimeoutUs = if (fedInput) 0L else TIMEOUT_US
+                while (!outputDone) {
+                    val outIndex = codec.dequeueOutputBuffer(bufferInfo, outputTimeoutUs)
+                    outputTimeoutUs = 0L
+                    when {
+                        outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                        outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            if (!muxerStarted) {
+                                trackIndex = muxer.addTrack(codec.outputFormat)
+                                muxer.start()
+                                muxerStarted = true
+                            }
                         }
-                    }
-                    outIndex >= 0 -> {
-                        val outBuf = codec.getOutputBuffer(outIndex)
-                        val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                        if (outBuf != null && !isConfig && bufferInfo.size > 0 && muxerStarted) {
-                            outBuf.position(bufferInfo.offset)
-                            outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                            muxer.writeSampleData(trackIndex, outBuf, bufferInfo)
+                        outIndex >= 0 -> {
+                            val outBuf = codec.getOutputBuffer(outIndex)
+                            val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                            if (outBuf != null && !isConfig && bufferInfo.size > 0 && muxerStarted) {
+                                outBuf.position(bufferInfo.offset)
+                                outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                                muxer.writeSampleData(trackIndex, outBuf, bufferInfo)
+                            }
+                            val eos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                            codec.releaseOutputBuffer(outIndex, false)
+                            if (eos) outputDone = true
                         }
-                        val eos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                        codec.releaseOutputBuffer(outIndex, false)
-                        if (eos) outputDone = true
+                        else -> break
                     }
                 }
             }
