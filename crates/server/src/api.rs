@@ -114,7 +114,7 @@ impl From<DbError> for ApiError {
 impl From<PipelineError> for ApiError {
     fn from(err: PipelineError) -> Self {
         match err {
-            PipelineError::Wav(_) | PipelineError::UnsupportedFormat(_) => {
+            PipelineError::UnsupportedFormat(_) => {
                 ApiError::BadRequest(err.to_string())
             }
             PipelineError::Db(db) => ApiError::from(db),
@@ -608,31 +608,33 @@ mod tests {
     use axum::http::Request;
     use http_body_util::BodyExt;
     use murmur_core::conversation::DEFAULT_CONVERSATION_GAP_SECS;
-    use murmur_core::speaker::Embedding;
     use tower::ServiceExt;
 
     use super::*;
-    use crate::engine::{
-        AudioInfo, ENGINE_SCHEMA_VERSION, EngineOutput, FakeEngine, InProcessEngine, Turn,
-    };
-    use crate::pipeline::{
-        DEFAULT_ALLOWED_LANGUAGES, SpeakerEmbedder, TARGET_SAMPLE_RATE, Transcriber, WholeClipVad,
-    };
+    use crate::engine::{AudioInfo, ENGINE_SCHEMA_VERSION, EngineOutput, FakeEngine, Turn};
+    use crate::pipeline::{DEFAULT_ALLOWED_LANGUAGES, TARGET_SAMPLE_RATE};
 
     const TEST_TOKEN: &str = "test-secret-token";
 
-    struct TestTranscriber;
-    impl Transcriber for TestTranscriber {
-        fn transcribe(&self, _pcm_16khz: &[f32]) -> Result<String, PipelineError> {
-            Ok("Hola des d'Android".to_string())
-        }
-    }
-
-    struct TestEmbedder;
-    impl SpeakerEmbedder for TestEmbedder {
-        fn extract_embedding(&self, _pcm_16khz: &[f32]) -> Result<Embedding, PipelineError> {
-            Ok(vec![1.0, 0.0, 0.0])
-        }
+    fn default_fake_engine() -> Arc<dyn Engine> {
+        Arc::new(FakeEngine::new(EngineOutput {
+            schema_version: ENGINE_SCHEMA_VERSION,
+            audio: AudioInfo {
+                duration_secs: 0.5,
+                rms: 0.176,
+                peak: 0.25,
+            },
+            is_speech: true,
+            turns: vec![Turn {
+                start_secs: 0.0,
+                end_secs: 0.5,
+                speaker_local: "SPEAKER_00".to_string(),
+                text: "Hola des d'Android".to_string(),
+                language: None,
+                language_probability: None,
+                embedding: vec![1.0, 0.0, 0.0],
+            }],
+        }))
     }
 
     fn make_wav_bytes_with_samples(sample_count: usize) -> Vec<u8> {
@@ -679,14 +681,7 @@ mod tests {
     }
 
     fn test_state(clips_dir: PathBuf) -> Arc<AppState> {
-        test_state_with_engine(
-            clips_dir,
-            Arc::new(InProcessEngine::new(
-                WholeClipVad::default(),
-                TestTranscriber,
-                TestEmbedder,
-            )),
-        )
+        test_state_with_engine(clips_dir, default_fake_engine())
     }
 
     #[tokio::test]
@@ -1056,73 +1051,49 @@ mod tests {
 
     #[tokio::test]
     async fn diarized_upload_persists_distinct_clusters_offsets_and_chronological_order() {
-        use crate::pipeline::{Diarizer, SpeakerTurn};
-
-        struct TwoTurnDiarizer;
-        impl Diarizer for TwoTurnDiarizer {
-            fn diarize(&self, _pcm_16khz: &[f32]) -> Result<Vec<SpeakerTurn>, PipelineError> {
-                Ok(vec![
-                    SpeakerTurn {
-                        start_secs: 0.0,
-                        end_secs: 1.0,
-                        local_label: "SPEAKER_00".into(),
-                    },
-                    SpeakerTurn {
-                        start_secs: 1.0,
-                        end_secs: 2.0,
-                        local_label: "SPEAKER_01".into(),
-                    },
-                ])
-            }
-        }
-
-        struct HalfClipEmbedder;
-        impl SpeakerEmbedder for HalfClipEmbedder {
-            fn extract_embedding(&self, pcm_16khz: &[f32]) -> Result<Embedding, PipelineError> {
-                let mean = pcm_16khz.iter().copied().sum::<f32>() / pcm_16khz.len().max(1) as f32;
-                if mean >= 0.0 {
-                    Ok(vec![1.0, 0.0, 0.0])
-                } else {
-                    Ok(vec![0.0, 1.0, 0.0])
-                }
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let state = test_state_with_engine(
             dir.path().join("clips"),
-            Arc::new(
-                InProcessEngine::new(WholeClipVad::default(), TestTranscriber, HalfClipEmbedder)
-                    .with_diarizer(Arc::new(TwoTurnDiarizer)),
-            ),
+            Arc::new(FakeEngine::new(EngineOutput {
+                schema_version: ENGINE_SCHEMA_VERSION,
+                audio: AudioInfo {
+                    duration_secs: 2.0,
+                    rms: 0.18,
+                    peak: 0.25,
+                },
+                is_speech: true,
+                turns: vec![
+                    Turn {
+                        start_secs: 0.0,
+                        end_secs: 1.0,
+                        speaker_local: "SPEAKER_00".into(),
+                        text: "Hola des d'Android".into(),
+                        language: None,
+                        language_probability: None,
+                        embedding: vec![1.0, 0.0, 0.0],
+                    },
+                    Turn {
+                        start_secs: 1.0,
+                        end_secs: 2.0,
+                        speaker_local: "SPEAKER_01".into(),
+                        text: "Hola des d'Android".into(),
+                        language: None,
+                        language_probability: None,
+                        embedding: vec![0.0, 1.0, 0.0],
+                    },
+                ],
+            })),
         );
         let app = router(state);
-
-        // 2s WAV: first 1s positive, second 1s negative so HalfClipEmbedder produces orthogonal vectors.
-        let mut buf = std::io::Cursor::new(Vec::new());
-        let spec = hound::WavSpec {
-            channels: 1,
-            sample_rate: TARGET_SAMPLE_RATE,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        {
-            let mut writer = hound::WavWriter::new(&mut buf, spec).unwrap();
-            for _ in 0..TARGET_SAMPLE_RATE {
-                writer.write_sample(6000_i16).unwrap();
-            }
-            for _ in 0..TARGET_SAMPLE_RATE {
-                writer.write_sample(-6000_i16).unwrap();
-            }
-            writer.finalize().unwrap();
-        }
 
         let upload_req = Request::builder()
             .method("POST")
             .uri("/api/clips")
             .header("authorization", format!("Bearer {TEST_TOKEN}"))
             .header("x-clip-id", "diarized-clip-1")
-            .body(Body::from(buf.into_inner()))
+            .body(Body::from(make_wav_bytes_with_samples(
+                TARGET_SAMPLE_RATE as usize * 2,
+            )))
             .unwrap();
         let res = app.clone().oneshot(upload_req).await.unwrap();
         assert_eq!(res.status(), StatusCode::CREATED);
@@ -1210,11 +1181,7 @@ mod tests {
         let state = Arc::new(AppState {
             store: Mutex::new(db),
             registry: Mutex::new(registry),
-            engine: Arc::new(InProcessEngine::new(
-                WholeClipVad::default(),
-                TestTranscriber,
-                TestEmbedder,
-            )),
+            engine: default_fake_engine(),
             extraction_semaphore: Arc::new(Semaphore::new(1)),
             audio_store: mem_store.clone(),
             api_token: TEST_TOKEN.to_string(),

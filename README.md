@@ -9,7 +9,8 @@ Always-on Android voice capture with local Mac transcription and speaker identif
 ## Architecture
 
 - **`crates/core`**: Pure, deterministic domain logic (speaker clustering, cosine-similarity matching, retroactive re-labeling, suggestion thresholds, and 30-day audio retention rules) verified with [`cucumber-rs`](https://github.com/cucumber-rs/cucumber) BDD specs and TDD.
-- **`crates/server`**: Authoritative Rust server (`axum` + SQLite) handling clip ingestion, transcription/embedding traits, retention cleanup, and REST APIs.
+- **`crates/server`**: Authoritative Rust server (`axum` + SQLite) handling clip ingestion, HTTP calls to the stateless audio engine, retention cleanup, and REST APIs.
+- **`engine/`**: Stateless Python audio processing engine (`POST /process`, contract in [`docs/engine-contract.md`](docs/engine-contract.md)) performing mandatory within-clip diarization + speaker embeddings (`pyannote/speaker-diarization-3.1`) and Catalan/Spanish ASR (`OpenVoiceOS/stt-ca-es-conformer-transducer-large-onnx` via `onnx-asr`).
 - **`android/`**: Kotlin + Jetpack Compose client with a user-togglable always-on `ForegroundService`, local VAD capture, background sync, timeline reader, and speaker labeling UI.
 
 ## Development Principles
@@ -22,52 +23,41 @@ Always-on Android voice capture with local Mac transcription and speaker identif
 
 ## Running the Pilot
 
-### 1. Mac Server
+### 1. Python Audio Engine (stateless)
+
+Accept the Hugging Face licence for [`pyannote/speaker-diarization-3.1`](https://huggingface.co/pyannote/speaker-diarization-3.1), install `ffmpeg`, and start the local engine (bound strictly to `127.0.0.1`):
 
 ```sh
-brew install whisper-cpp ffmpeg
-mkdir -p models
-curl -L -o models/ggml-large-v3-turbo.bin \
-  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
-curl -L -o models/wespeaker_en_voxceleb_CAM++.onnx \
-  https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus/resolve/main/voxceleb_CAM%2B%2B.onnx
+brew install ffmpeg
+python3 -m venv .venv-engine && source .venv-engine/bin/activate
+pip install -r engine/requirements.txt
 
+HF_TOKEN=<your-hf-token> \
+  uvicorn server:app --app-dir engine --host 127.0.0.1 --port 8090
+```
+
+Optional engine env vars:
+- `MURMUR_ASR_MODEL`: override the default ONNX ASR model (`OpenVoiceOS/stt-ca-es-conformer-transducer-large-onnx`).
+- `MURMUR_DIARIZE_MODEL`: override the default diarization pipeline (`pyannote/speaker-diarization-3.1`).
+
+### 2. Mac Server (Rust)
+
+```sh
 MURMUR_API_TOKEN=change-me-secret \
 MURMUR_DATA_DIR=./data \
-MURMUR_WHISPER_MODEL=./models/ggml-large-v3-turbo.bin \
-MURMUR_SPEAKER_MODEL=./models/wespeaker_en_voxceleb_CAM++.onnx \
+MURMUR_ENGINE_URL=http://127.0.0.1:8090 \
   cargo run -p murmur-server
 ```
 
 Required:
 - `MURMUR_API_TOKEN`: bearer token protecting all `/api/*` endpoints.
-- `MURMUR_SPEAKER_MODEL=./models/wespeaker_en_voxceleb_CAM++.onnx`: required path to a local ONNX speaker embedding model (download `wespeaker_en_voxceleb_CAM++.onnx` from `https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus/resolve/main/voxceleb_CAM%2B%2B.onnx`). The server refuses to start if unset or if the file does not exist.
+- `MURMUR_ENGINE_URL`: URL of the local Python audio engine (e.g. `http://127.0.0.1:8090`). The server refuses to start if unset.
 
 Optional:
 - `MURMUR_PORT=8787` (default): TCP port `murmur-server` binds on `0.0.0.0`.
 - `MURMUR_DB_PATH`: override the SQLite database file path (defaults to `<MURMUR_DATA_DIR>/murmur.db`).
 - `MURMUR_READ_ONLY_AUDIO=1`: disable audio writes/deletes and retention cleanup (recommended when serving a reprocessed DB copy that shares the original audio store).
 - `MURMUR_SPEAKER_MATCH_THRESHOLD` / `MURMUR_SPEAKER_SUGGESTION_THRESHOLD`: override cosine-similarity thresholds (default `0.55` / `0.40`).
-- `MURMUR_ASR_URL=http://127.0.0.1:8090`: sends clips to the local Python `faster-whisper` ASR sidecar (takes priority over `MURMUR_WHISPER_SERVER_URL` and `MURMUR_WHISPER_MODEL`; when unset, the existing `whisper-server` / `whisper-cli` paths remain active).
-- `MURMUR_WHISPER_SERVER_URL=http://127.0.0.1:8080`: sends clips to a persistent `whisper-server` daemon (keeps the model loaded in RAM/Metal for sub-second transcription instead of reloading `whisper-cli` per clip). Start it with `whisper-server -m ./models/ggml-large-v3-turbo.bin --port 8080 -bs 5`.
-
-#### Optional: Python ASR Sidecar (`faster-whisper`)
-
-Run the local sidecar (bound strictly to `127.0.0.1`) to use any `faster-whisper` / CTranslate2 model:
-
-```sh
-python3 -m venv .venv-sidecar && source .venv-sidecar/bin/activate
-pip install -r sidecar/requirements.txt
-MURMUR_ASR_MODEL=Systran/faster-whisper-large-v3-turbo \
-  uvicorn asr_server:app --app-dir sidecar --host 127.0.0.1 --port 8090
-```
-
-Then start `murmur-server` with `MURMUR_ASR_URL=http://127.0.0.1:8090`.
-
-To also enable within-clip speaker diarization (`POST /diarize`), accept the Hugging Face licence for `pyannote/speaker-diarization-community-1` (or `pyannote/speaker-diarization-3.1`), export `HF_TOKEN=<your-token>` (never commit tokens) when starting the sidecar, and start `murmur-server` with `MURMUR_DIARIZE_URL=http://127.0.0.1:8090`. When `MURMUR_DIARIZE_URL` is unset, a no-op diarizer keeps the existing whole-clip behavior.
-- `MURMUR_WHISPER_LANGUAGES=ca,es,en` (default): restricts auto-detected languages to this allow-list (re-transcribing with the first/primary language if `-l auto` drifts outside it). Set a single code (e.g. `ca`) to force that language directly.
-- `MURMUR_WHISPER_PROMPT`: optional initial vocabulary/orthography prompt passed to Whisper.
-- `MURMUR_VAD_MODEL=./models/ggml-silero-v6.2.0.bin`: enables `whisper-cli`'s built-in Silero VAD (`--vad`).
 - `MURMUR_CONVERSATION_GAP_SECS=90` (default): maximum silence gap in seconds between consecutive clips belonging to the same conversation in `GET /api/conversations`.
 - `MURMUR_S3_BUCKET` (optional): store retained raw audio clips in an S3-compatible bucket (AWS S3, Cloudflare R2, MinIO) instead of local disk. Also supports `MURMUR_S3_ENDPOINT`, `MURMUR_S3_REGION` (default `us-east-1`), `MURMUR_S3_PREFIX` (default `clips`), and standard `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` env vars (never commit credentials). To test locally with MinIO:
 
@@ -117,11 +107,11 @@ The server listens on `0.0.0.0:8787` (override with `MURMUR_PORT`). Expose it ov
 
 ### Reprocessing stored clips
 
-`murmur-reprocess` re-runs the current pipeline (including within-clip diarization when `MURMUR_DIARIZE_URL` is set) over all already-stored audio clips in chronological order, writing the new results into a **copy** of the SQLite database. The original database is opened read-only and is never modified, and stored audio files are treated as read-only inputs.
+`murmur-reprocess` re-runs the current Python engine over all already-stored audio clips in chronological order, writing the new results into a **copy** of the SQLite database. The original database is opened read-only and is never modified, and stored audio files are treated as read-only inputs.
 
 Prerequisites:
 - **Retained raw audio** must be available in local disk (`MURMUR_DATA_DIR/clips`) or S3 (`MURMUR_S3_*`). Clips whose audio has expired or been deleted are skipped with a warning.
-- **Sidecar (optional, for ASR / diarization)**: Python >= 3.10 with `sidecar/requirements.txt` installed, `HF_TOKEN` exported after accepting the pyannote Hugging Face licence, and `MURMUR_DIARIZE_URL=http://127.0.0.1:8090` set.
+- **Python engine running**: `uvicorn server:app --app-dir engine --host 127.0.0.1 --port 8090` with `HF_TOKEN` exported.
 
 1. Preview how many clips will be processed and whether any audio is missing (`--dry-run` writes nothing):
 
@@ -137,9 +127,7 @@ MURMUR_DATA_DIR=./data \
 
 ```sh
 MURMUR_DATA_DIR=./data \
-MURMUR_SPEAKER_MODEL=./models/wespeaker_en_voxceleb_CAM++.onnx \
-MURMUR_ASR_URL=http://127.0.0.1:8090 \
-MURMUR_DIARIZE_URL=http://127.0.0.1:8090 \
+MURMUR_ENGINE_URL=http://127.0.0.1:8090 \
   cargo run --release -p murmur-server --bin murmur-reprocess -- \
   --src-db ./data/murmur.db \
   --dst-db ./data/murmur_reprocessed.db
@@ -153,11 +141,11 @@ MURMUR_DATA_DIR=./data \
 MURMUR_DB_PATH=./data/murmur_reprocessed.db \
 MURMUR_PORT=8789 \
 MURMUR_READ_ONLY_AUDIO=1 \
-MURMUR_SPEAKER_MODEL=./models/wespeaker_en_voxceleb_CAM++.onnx \
+MURMUR_ENGINE_URL=http://127.0.0.1:8090 \
   cargo run --release -p murmur-server --bin murmur-server
 ```
 
-### 2. Android Client
+### 3. Android Client
 
 1. Open `android/` in Android Studio (or build with Gradle).
 2. Install on your Android device and grant Microphone + Notification permissions.

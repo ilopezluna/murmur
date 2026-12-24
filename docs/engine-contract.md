@@ -1,6 +1,6 @@
 # Audio Processing Engine Contract
 
-This document defines the stateless boundary between the **audio processing engine** and the **murmur server**. The contract is language- and transport-agnostic so the engine can run in-process (Rust today) or be extracted later into an HTTP service or CLI in any language (Rust, Python, etc.).
+This document defines the stateless boundary between the **audio processing engine** (`engine/`, Python) and the **murmur server** (`crates/server`, Rust). The contract is language- and transport-agnostic so the engine can run as a local HTTP service (`POST /process`) or be extracted later into a standalone library.
 
 ## Overview
 
@@ -59,9 +59,9 @@ This document defines the stateless boundary between the **audio processing engi
   - `language_probability` (`f32` | `null`): confidence in `[0.0, 1.0]` for the detected language when reported by the backend, otherwise `null`.
   - `embedding` (`f32[]`): fixed-dimension voice embedding for this turn, never `null`. Must be non-empty, every value must be finite (no `NaN` or `±inf`), and the dimension must be constant for a given engine configuration.
 - **Diarization rules**:
+  - Within-clip speaker diarization is mandatory.
   - Overlapping diarized turns are resolved in favor of the longer turn.
   - Turns shorter than the minimum turn duration (`0.5` s) are dropped.
-  - When no diarizer is configured, there is a single turn covering the whole clip (`start_secs = 0.0`, `end_secs = audio.duration_secs`, `speaker_local = "SPEAKER_00"`), unless transcription yields empty text.
 - **Errors**:
   - Decode failures, unsupported formats, ASR errors, diarization errors, and embedding errors MUST be returned as an error value (never as an empty `is_speech: false` / `turns: []` success).
 
@@ -93,6 +93,5 @@ This document defines the stateless boundary between the **audio processing engi
 
 ## Known deviations
 
-- **Non-sidecar transcribers (`whisper-cli`, `whisper-server`)**: These legacy backends currently enforce `allowed_languages` (retrying with the primary language on drift) but do not yet consume `language_hint` or report `language` / `language_probability` in their `Transcriber` implementation; they return `language: null` and `language_probability: null`, preserving existing behaviour.
-- **Turn-to-turn hint propagation within a single diarized clip**: Inside `InProcessEngine`, when a single clip is split into multiple diarized turns, the resolved language of turn `i` is passed as the `language_hint` for turn `i + 1` within the same `process` call (with no state retained across calls). This preserves exact pre-refactor behaviour for multi-turn clips while keeping the engine stateless across clips.
+- **Bilingual Conformer ASR (`OpenVoiceOS/stt-ca-es-conformer-transducer-large-onnx`)**: Transcribes Catalan and Spanish (including intra-utterance code-switching) as lowercase plain text without punctuation, and does not report per-turn language ID (`language: null`, `language_probability: null`).
 - **Empty-text turns and language history**: Turns whose transcription is empty/whitespace-only are omitted from `turns` per the contract, so they do not refresh the server's `last_language` history.

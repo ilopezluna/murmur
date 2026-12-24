@@ -1,18 +1,14 @@
-//! Stateless audio processing engine boundary and in-process implementation.
+//! Stateless audio processing engine boundary and HTTP client implementation.
 //!
 //! Contract specification: `docs/engine-contract.md`.
 
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use murmur_core::speaker::Embedding;
 use serde::{Deserialize, Serialize};
 
-use crate::pipeline::{
-    DEFAULT_ALLOWED_LANGUAGES, Diarizer, MIN_DIARIZED_TURN_SECS, NoopDiarizer, PipelineError,
-    SpeakerEmbedder, TARGET_SAMPLE_RATE, Transcriber, VoiceActivityDetector, compute_audio_stats,
-    decode_audio_bytes_16khz_mono, resolve_non_overlapping_turns,
-};
+use crate::pipeline::{DEFAULT_ALLOWED_LANGUAGES, PipelineError};
 
 /// Current engine output contract version.
 pub const ENGINE_SCHEMA_VERSION: u32 = 1;
@@ -58,7 +54,7 @@ pub struct AudioInfo {
     pub peak: f32,
 }
 
-/// Single diarized (or whole-clip) speech turn produced by the engine.
+/// Single diarized speech turn produced by the engine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
     pub start_secs: f32,
@@ -82,13 +78,26 @@ pub struct EngineOutput {
 fn validate_embedding(embedding: &[f32]) -> Result<(), PipelineError> {
     if embedding.is_empty() {
         return Err(PipelineError::Embedding(
-            "embedder returned an empty embedding".to_string(),
+            "engine returned an empty embedding".to_string(),
         ));
     }
     if embedding.iter().any(|v| !v.is_finite()) {
         return Err(PipelineError::Embedding(
-            "embedder returned a non-finite value in embedding".to_string(),
+            "engine returned a non-finite value in embedding".to_string(),
         ));
+    }
+    Ok(())
+}
+
+pub fn validate_engine_output(output: &EngineOutput) -> Result<(), PipelineError> {
+    if output.schema_version != ENGINE_SCHEMA_VERSION {
+        return Err(PipelineError::Engine(format!(
+            "unsupported engine schema_version {} (expected {ENGINE_SCHEMA_VERSION})",
+            output.schema_version
+        )));
+    }
+    for turn in &output.turns {
+        validate_embedding(&turn.embedding)?;
     }
     Ok(())
 }
@@ -98,176 +107,115 @@ pub trait Engine: Send + Sync {
     fn process(&self, input: EngineInput) -> Result<EngineOutput, PipelineError>;
 }
 
-/// In-process engine wrapping the existing VAD, diarizer, transcriber, and embedder pipeline.
-pub struct InProcessEngine<V, T, E> {
-    vad: V,
-    transcriber: T,
-    embedder: E,
-    diarizer: Arc<dyn Diarizer>,
+/// HTTP client calling the stateless Python audio engine (`POST /process`).
+#[derive(Debug, Clone)]
+pub struct HttpEngine {
+    client: reqwest::blocking::Client,
+    endpoint: String,
 }
 
-impl<V, T, E> InProcessEngine<V, T, E>
-where
-    V: VoiceActivityDetector,
-    T: Transcriber,
-    E: SpeakerEmbedder,
-{
-    pub fn new(vad: V, transcriber: T, embedder: E) -> Self {
-        Self {
-            vad,
-            transcriber,
-            embedder,
-            diarizer: Arc::new(NoopDiarizer),
+impl HttpEngine {
+    pub fn new(server_url: impl AsRef<str>) -> Result<Self, PipelineError> {
+        let base = server_url.as_ref().trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err(PipelineError::Engine(
+                "engine URL must not be empty".to_string(),
+            ));
         }
-    }
-
-    pub fn with_diarizer(mut self, diarizer: Arc<dyn Diarizer>) -> Self {
-        self.diarizer = diarizer;
-        self
+        let endpoint = if base.ends_with("/process") {
+            base.to_string()
+        } else {
+            format!("{base}/process")
+        };
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(300))
+            .build()
+            .map_err(|e| PipelineError::Engine(e.to_string()))?;
+        Ok(Self { client, endpoint })
     }
 }
 
-impl<V, T, E> Engine for InProcessEngine<V, T, E>
-where
-    V: VoiceActivityDetector,
-    T: Transcriber,
-    E: SpeakerEmbedder,
-{
+impl Engine for HttpEngine {
     fn process(&self, input: EngineInput) -> Result<EngineOutput, PipelineError> {
         let started = Instant::now();
-        let pcm = decode_audio_bytes_16khz_mono(&input.audio_bytes, input.content_type.as_deref())?;
-        let stats = compute_audio_stats(&pcm);
-        let audio = AudioInfo {
-            duration_secs: stats.duration_secs,
-            rms: stats.rms,
-            peak: stats.peak,
-        };
-        let windows = self.vad.detect_speech(&pcm)?;
-        let window_count = windows.len();
-        if windows.is_empty() {
-            return Ok(EngineOutput {
-                schema_version: ENGINE_SCHEMA_VERSION,
-                audio,
-                is_speech: false,
-                turns: Vec::new(),
-            });
+        let content_type = input
+            .content_type
+            .as_deref()
+            .unwrap_or("application/octet-stream");
+
+        let mut req = self
+            .client
+            .post(&self.endpoint)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(input.audio_bytes);
+
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(hint) = input.options.language_hint.as_deref().filter(|s| !s.is_empty()) {
+            query.push(("language_hint", hint.to_string()));
+        }
+        if !input.options.allowed_languages.is_empty() {
+            query.push((
+                "allowed_languages",
+                input.options.allowed_languages.join(","),
+            ));
+        }
+        if !query.is_empty() {
+            req = req.query(&query);
         }
 
-        let mut turns = Vec::with_capacity(window_count);
-        let mut current_hint = input.options.language_hint.clone();
-        let allowed = &input.options.allowed_languages;
+        let response = req
+            .send()
+            .map_err(|e| PipelineError::Engine(format!("engine request failed: {e}")))?;
 
-        for window in windows {
-            let slice = &pcm[window.start..window.end];
-            let window_offset_secs = window.start as f32 / TARGET_SAMPLE_RATE as f32;
-            let window_duration = slice.len() as f32 / TARGET_SAMPLE_RATE as f32;
-
-            if self.diarizer.is_noop() {
-                let res = self.transcriber.transcribe_with_hint(
-                    slice,
-                    current_hint.as_deref(),
-                    allowed,
-                )?;
-                if let Some(ref lang) = res.language {
-                    current_hint = Some(lang.clone());
-                }
-                let trimmed = res.text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let embedding = self.embedder.extract_embedding(slice)?;
-                validate_embedding(&embedding)?;
-                turns.push(Turn {
-                    start_secs: window_offset_secs,
-                    end_secs: window_offset_secs + window_duration,
-                    speaker_local: "SPEAKER_00".to_string(),
-                    text: trimmed.to_string(),
-                    language: res.language,
-                    language_probability: res.language_probability,
-                    embedding,
-                });
-                continue;
-            }
-
-            let raw_turns = self.diarizer.diarize(slice)?;
-            let resolved =
-                resolve_non_overlapping_turns(&raw_turns, window_duration, MIN_DIARIZED_TURN_SECS);
-
-            for turn in resolved {
-                let start_idx = ((turn.start_secs * TARGET_SAMPLE_RATE as f32).round() as usize)
-                    .min(slice.len());
-                let end_idx =
-                    ((turn.end_secs * TARGET_SAMPLE_RATE as f32).round() as usize).min(slice.len());
-                if end_idx <= start_idx {
-                    continue;
-                }
-                let turn_slice = &slice[start_idx..end_idx];
-                let res = self.transcriber.transcribe_with_hint(
-                    turn_slice,
-                    current_hint.as_deref(),
-                    allowed,
-                )?;
-                if let Some(ref lang) = res.language {
-                    current_hint = Some(lang.clone());
-                }
-                let trimmed = res.text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let embedding = self.embedder.extract_embedding(turn_slice)?;
-                validate_embedding(&embedding)?;
-                turns.push(Turn {
-                    start_secs: window_offset_secs + turn.start_secs,
-                    end_secs: window_offset_secs + turn.end_secs,
-                    speaker_local: turn.local_label,
-                    text: trimmed.to_string(),
-                    language: res.language,
-                    language_probability: res.language_probability,
-                    embedding,
-                });
-            }
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().unwrap_or_default();
+            return Err(PipelineError::Engine(format!(
+                "engine returned {status}: {}",
+                body.trim()
+            )));
         }
 
-        let total_chars: usize = turns.iter().map(|t| t.text.chars().count()).sum();
+        let output: EngineOutput = response
+            .json()
+            .map_err(|e| PipelineError::Engine(format!("invalid engine JSON: {e}")))?;
+        validate_engine_output(&output)?;
+
+        let total_chars: usize = output.turns.iter().map(|t| t.text.chars().count()).sum();
         let log_transcripts = matches!(
             std::env::var("MURMUR_LOG_TRANSCRIPTS").as_deref(),
             Ok("1") | Ok("true") | Ok("TRUE")
         );
         if log_transcripts {
-            let preview: String = turns
+            let preview: String = output
+                .turns
                 .first()
                 .map(|t| t.text.chars().take(80).collect())
                 .unwrap_or_else(|| "<empty/skipped>".to_string());
             eprintln!(
-                "[pipeline] duration={:.2}s rms={:.4} peak={:.4} windows={} segments={} chars={} elapsed_ms={} preview={:?}",
-                stats.duration_secs,
-                stats.rms,
-                stats.peak,
-                window_count,
-                turns.len(),
+                "[engine] duration={:.2}s rms={:.4} peak={:.4} segments={} chars={} elapsed_ms={} preview={:?}",
+                output.audio.duration_secs,
+                output.audio.rms,
+                output.audio.peak,
+                output.turns.len(),
                 total_chars,
                 started.elapsed().as_millis(),
                 preview
             );
         } else {
             eprintln!(
-                "[pipeline] duration={:.2}s rms={:.4} peak={:.4} windows={} segments={} chars={} elapsed_ms={}",
-                stats.duration_secs,
-                stats.rms,
-                stats.peak,
-                window_count,
-                turns.len(),
+                "[engine] duration={:.2}s rms={:.4} peak={:.4} segments={} chars={} elapsed_ms={}",
+                output.audio.duration_secs,
+                output.audio.rms,
+                output.audio.peak,
+                output.turns.len(),
                 total_chars,
                 started.elapsed().as_millis(),
             );
         }
 
-        Ok(EngineOutput {
-            schema_version: ENGINE_SCHEMA_VERSION,
-            audio,
-            is_speech: true,
-            turns,
-        })
+        Ok(output)
     }
 }
 
@@ -301,10 +249,11 @@ impl Engine for FakeEngine {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::path::PathBuf;
 
     use super::*;
-    use crate::pipeline::{TARGET_SAMPLE_RATE, WholeClipVad};
 
     #[test]
     fn engine_output_json_matches_v1_contract_fixture() {
@@ -379,123 +328,101 @@ mod tests {
     }
 
     #[test]
-    fn in_process_engine_marks_silence_as_non_speech_with_empty_turns() {
-        struct PanicTranscriber;
-        impl Transcriber for PanicTranscriber {
-            fn transcribe(&self, _pcm_16khz: &[f32]) -> Result<String, PipelineError> {
-                panic!("transcriber must not be called on silence");
-            }
-        }
-        struct PanicEmbedder;
-        impl SpeakerEmbedder for PanicEmbedder {
-            fn extract_embedding(&self, _pcm_16khz: &[f32]) -> Result<Embedding, PipelineError> {
-                panic!("embedder must not be called on silence");
-            }
-        }
-
-        let mut buf = std::io::Cursor::new(Vec::new());
-        let spec = hound::WavSpec {
-            channels: 1,
-            sample_rate: TARGET_SAMPLE_RATE,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
+    fn validate_engine_output_rejects_bad_schema_and_embeddings() {
+        let mut out = EngineOutput {
+            schema_version: 99,
+            audio: AudioInfo {
+                duration_secs: 1.0,
+                rms: 0.1,
+                peak: 0.3,
+            },
+            is_speech: true,
+            turns: vec![],
         };
-        {
-            let mut writer = hound::WavWriter::new(&mut buf, spec).unwrap();
-            for _ in 0..8_000 {
-                writer.write_sample(0_i16).unwrap();
-            }
-            writer.finalize().unwrap();
-        }
+        assert!(matches!(
+            validate_engine_output(&out),
+            Err(PipelineError::Engine(_))
+        ));
 
-        let engine = InProcessEngine::new(WholeClipVad::default(), PanicTranscriber, PanicEmbedder);
-        let out = engine
+        out.schema_version = ENGINE_SCHEMA_VERSION;
+        for bad in [vec![], vec![0.5, f32::NAN], vec![0.5, f32::INFINITY]] {
+            out.turns = vec![Turn {
+                start_secs: 0.0,
+                end_secs: 1.0,
+                speaker_local: "SPEAKER_00".into(),
+                text: "hola".into(),
+                language: None,
+                language_probability: None,
+                embedding: bad,
+            }];
+            assert!(matches!(
+                validate_engine_output(&out),
+                Err(PipelineError::Embedding(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn http_engine_rejects_empty_url() {
+        assert!(matches!(
+            HttpEngine::new("   "),
+            Err(PipelineError::Engine(_))
+        ));
+    }
+
+    #[test]
+    fn http_engine_posts_audio_and_parses_v1_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let expected = EngineOutput {
+            schema_version: ENGINE_SCHEMA_VERSION,
+            audio: AudioInfo {
+                duration_secs: 2.0,
+                rms: 0.2,
+                peak: 0.5,
+            },
+            is_speech: true,
+            turns: vec![Turn {
+                start_secs: 0.0,
+                end_secs: 2.0,
+                speaker_local: "SPEAKER_00".into(),
+                text: "bon dia".into(),
+                language: None,
+                language_probability: None,
+                embedding: vec![0.6, 0.8],
+            }],
+        };
+        let resp_body = serde_json::to_string(&expected).unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            req
+        });
+
+        let engine = HttpEngine::new(format!("http://{addr}")).unwrap();
+        let actual = engine
             .process(EngineInput {
-                audio_bytes: buf.into_inner(),
+                audio_bytes: b"RIFF0000WAVE".to_vec(),
                 content_type: Some("audio/wav".to_string()),
-                options: EngineOptions::default(),
+                options: EngineOptions {
+                    language_hint: Some("ca".to_string()),
+                    allowed_languages: vec!["ca".to_string(), "es".to_string()],
+                },
             })
             .unwrap();
-        assert_eq!(out.schema_version, ENGINE_SCHEMA_VERSION);
-        assert!(!out.is_speech);
-        assert!(out.turns.is_empty());
-        assert!((out.audio.duration_secs - 0.5).abs() < 1e-4);
-    }
 
-    fn make_speech_wav() -> Vec<u8> {
-        let mut buf = std::io::Cursor::new(Vec::new());
-        let spec = hound::WavSpec {
-            channels: 1,
-            sample_rate: TARGET_SAMPLE_RATE,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        {
-            let mut writer = hound::WavWriter::new(&mut buf, spec).unwrap();
-            for i in 0..8_000 {
-                let t = i as f32 / TARGET_SAMPLE_RATE as f32;
-                let s = (0.25 * (2.0 * std::f32::consts::PI * 330.0 * t).sin() * i16::MAX as f32)
-                    as i16;
-                writer.write_sample(s).unwrap();
-            }
-            writer.finalize().unwrap();
-        }
-        buf.into_inner()
-    }
-
-    struct FixedTranscriber;
-    impl Transcriber for FixedTranscriber {
-        fn transcribe(&self, _pcm_16khz: &[f32]) -> Result<String, PipelineError> {
-            Ok("Synthetic speech turn.".to_string())
-        }
-    }
-
-    struct FixedEmbedder(Embedding);
-    impl SpeakerEmbedder for FixedEmbedder {
-        fn extract_embedding(&self, _pcm_16khz: &[f32]) -> Result<Embedding, PipelineError> {
-            Ok(self.0.clone())
-        }
-    }
-
-    #[test]
-    fn in_process_engine_rejects_empty_embedding() {
-        let engine = InProcessEngine::new(
-            WholeClipVad::default(),
-            FixedTranscriber,
-            FixedEmbedder(vec![]),
-        );
-        let err = engine
-            .process(EngineInput {
-                audio_bytes: make_speech_wav(),
-                content_type: Some("audio/wav".to_string()),
-                options: EngineOptions::default(),
-            })
-            .unwrap_err();
-        assert!(
-            matches!(err, PipelineError::Embedding(_)),
-            "expected PipelineError::Embedding, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn in_process_engine_rejects_non_finite_embedding() {
-        for bad in [vec![0.5, f32::NAN, 0.25], vec![0.5, f32::INFINITY, 0.25]] {
-            let engine = InProcessEngine::new(
-                WholeClipVad::default(),
-                FixedTranscriber,
-                FixedEmbedder(bad),
-            );
-            let err = engine
-                .process(EngineInput {
-                    audio_bytes: make_speech_wav(),
-                    content_type: Some("audio/wav".to_string()),
-                    options: EngineOptions::default(),
-                })
-                .unwrap_err();
-            assert!(
-                matches!(err, PipelineError::Embedding(_)),
-                "expected PipelineError::Embedding, got {err:?}"
-            );
-        }
+        let req = handle.join().unwrap();
+        assert!(req.starts_with("POST /process?language_hint=ca&allowed_languages=ca%2Ces HTTP/1.1"));
+        assert_eq!(actual, expected);
     }
 }
