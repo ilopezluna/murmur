@@ -331,15 +331,16 @@ class PyannoteDiarizer:
         return turns, speaker_embeddings
 
     def extract_embedding(self, pcm_16khz: Sequence[float]) -> list[float]:
-        """Fallback embedding extraction directly from a turn waveform when masked pooling yields NaN."""
+        """Extracts a speaker embedding directly from a single turn waveform."""
         import torch
 
         pipeline = self.load()
         embed_fn = getattr(pipeline, "_embedding", None)
         if embed_fn is None:
-            raise EngineError("pyannote pipeline does not expose _embedding for fallback")
+            raise EngineError("pyannote pipeline does not expose _embedding")
         waveform = torch.tensor(pcm_16khz, dtype=torch.float32).reshape(1, 1, -1)
-        emb = embed_fn(waveform)
+        with torch.no_grad():
+            emb = embed_fn(waveform)
         return [float(v) for v in emb[0]]
 
 
@@ -390,14 +391,17 @@ class AudioEngine:
             if not text:
                 continue
 
-            raw_emb = raw_embeddings.get(turn.local_label)
-            try:
-                embedding = l2_normalize(raw_emb or [])
-            except EngineError:
-                if hasattr(self.diarizer, "extract_embedding"):
+            # Prefer a per-turn embedding so turns wrongly grouped under one local speaker
+            # by pyannote still receive distinct voice vectors; fall back to the clip-level
+            # speaker embedding if per-turn extraction yields NaN/empty.
+            embedding: list[float] | None = None
+            if hasattr(self.diarizer, "extract_embedding"):
+                try:
                     embedding = l2_normalize(self.diarizer.extract_embedding(turn_pcm))
-                else:
-                    raise
+                except EngineError:
+                    embedding = None
+            if embedding is None:
+                embedding = l2_normalize(raw_embeddings.get(turn.local_label) or [])
 
             turns_out.append(
                 {
