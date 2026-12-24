@@ -99,7 +99,7 @@ class MurmurEngineTest(unittest.TestCase):
         )
         self.assertEqual(
             murmur_engine.DEFAULT_DIARIZE_MODEL,
-            "pyannote/speaker-diarization-3.1",
+            "pyannote/speaker-diarization-community-1",
         )
 
     def test_silence_returns_non_speech_without_calling_models(self) -> None:
@@ -165,6 +165,28 @@ class MurmurEngineTest(unittest.TestCase):
         self.assertEqual(len(out["turns"]), 1)
         self.assertEqual(out["turns"][0]["text"], "hola")
         self.assertEqual(out["turns"][0]["speaker_local"], "SPEAKER_01")
+
+    def test_nan_diarizer_embedding_falls_back_to_turn_embedding(self) -> None:
+        class FallbackDiarizer(StubDiarizer):
+            def __init__(self) -> None:
+                super().__init__(
+                    turns=[murmur_engine.SpeakerTurn(0.0, 1.0, "SPEAKER_00")],
+                    embeddings={"SPEAKER_00": [float("nan"), float("nan")]},
+                )
+                self.fallback_calls = 0
+
+            def extract_embedding(self, pcm_16khz: list[float]) -> list[float]:
+                self.fallback_calls += 1
+                return [3.0, 4.0]
+
+        diarizer = FallbackDiarizer()
+        engine = murmur_engine.AudioEngine(asr=StubAsr(["hola"]), diarizer=diarizer)
+        out = engine.process(make_wav_bytes(duration_s=1.0, amplitude=0.25), "audio/wav")
+
+        self.assertEqual(diarizer.fallback_calls, 1)
+        self.assertEqual(len(out["turns"]), 1)
+        self.assertAlmostEqual(out["turns"][0]["embedding"][0], 0.6, places=5)
+        self.assertAlmostEqual(out["turns"][0]["embedding"][1], 0.8, places=5)
 
     def test_invalid_embedding_raises_engine_error(self) -> None:
         for bad_emb in ([], [0.0, 0.0], [float("nan"), 1.0]):

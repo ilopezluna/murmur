@@ -32,8 +32,8 @@ MAX_AUDIO_BYTES = 64 * 1024 * 1024
 MAX_DECODED_SAMPLES = TARGET_SAMPLE_RATE * 36 * 60
 
 DEFAULT_ASR_MODEL = "OpenVoiceOS/stt-ca-es-conformer-transducer-large-onnx"
-DEFAULT_DIARIZE_MODEL = "pyannote/speaker-diarization-3.1"
-FALLBACK_DIARIZE_MODEL = "pyannote/speaker-diarization-community-1"
+DEFAULT_DIARIZE_MODEL = "pyannote/speaker-diarization-community-1"
+FALLBACK_DIARIZE_MODEL = "pyannote/speaker-diarization-3.1"
 
 
 class EngineError(RuntimeError):
@@ -330,6 +330,18 @@ class PyannoteDiarizer:
 
         return turns, speaker_embeddings
 
+    def extract_embedding(self, pcm_16khz: Sequence[float]) -> list[float]:
+        """Fallback embedding extraction directly from a turn waveform when masked pooling yields NaN."""
+        import torch
+
+        pipeline = self.load()
+        embed_fn = getattr(pipeline, "_embedding", None)
+        if embed_fn is None:
+            raise EngineError("pyannote pipeline does not expose _embedding for fallback")
+        waveform = torch.tensor(pcm_16khz, dtype=torch.float32).reshape(1, 1, -1)
+        emb = embed_fn(waveform)
+        return [float(v) for v in emb[0]]
+
 
 class AudioEngine:
     """Stateless single-clip audio processor matching docs/engine-contract.md (v1)."""
@@ -373,14 +385,19 @@ class AudioEngine:
             if end_idx <= start_idx:
                 continue
 
-            text = self.asr.transcribe(pcm[start_idx:end_idx]).strip()
+            turn_pcm = pcm[start_idx:end_idx]
+            text = self.asr.transcribe(turn_pcm).strip()
             if not text:
                 continue
 
             raw_emb = raw_embeddings.get(turn.local_label)
-            if raw_emb is None:
-                raise EngineError(f"missing speaker embedding for {turn.local_label}")
-            embedding = l2_normalize(raw_emb)
+            try:
+                embedding = l2_normalize(raw_emb or [])
+            except EngineError:
+                if hasattr(self.diarizer, "extract_embedding"):
+                    embedding = l2_normalize(self.diarizer.extract_embedding(turn_pcm))
+                else:
+                    raise
 
             turns_out.append(
                 {

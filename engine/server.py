@@ -158,8 +158,10 @@ def create_app(engine: AudioEngine | None = None):
                 allowed_languages=_parse_allowed_languages(allowed_languages),
             )
         except ValueError as exc:
+            print(f"[engine] 400 bad audio: {exc}", flush=True)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except EngineError as exc:
+            print(f"[engine] 500 engine error: {exc}", flush=True)
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     return fastapi_app
