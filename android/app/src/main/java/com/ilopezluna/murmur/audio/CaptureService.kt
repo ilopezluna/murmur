@@ -34,6 +34,10 @@ import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executor
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -85,7 +89,7 @@ class CaptureService : Service() {
             WavWriter.SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(frameSamples * 4)
+        ).coerceAtLeast(frameSamples * 16)
 
         val recorder = AudioRecord(
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
@@ -126,16 +130,13 @@ class CaptureService : Service() {
     private val clipEncoder = OpusEncoder()
 
     private fun saveClip(clipsDir: File, samples: ShortArray) {
-        enforcePendingClipLimit(clipsDir, MAX_PENDING_CHUNKS - 1)
+        // Compute capture timestamp immediately on the audio thread before async encoding.
         val metadata = ClipMetadata.fromSamples(samples)
-        val timestamp = Instant.ofEpochMilli(metadata.capturedAtMs).toString().replace(":", "-")
-        val clipId = "${timestamp}_${UUID.randomUUID()}"
-        // Write metadata sidecar before publishing the clip file so sync never reads a clip without its metadata.
-        val placeholderFile = File(clipsDir, "$clipId.opus")
-        metadata.writeSidecar(placeholderFile)
-        clipEncoder.writeClip(clipsDir, clipId, samples)
-        refreshPendingCount(clipsDir)
-        requestAutoSync(applicationContext)
+        val appContext = applicationContext
+        enqueueClipEncode(encodeExecutor, clipsDir, samples, metadata, clipEncoder) {
+            refreshPendingCount(clipsDir)
+            requestAutoSync(appContext)
+        }
     }
 
     private fun ensureNotificationChannel() {
@@ -176,11 +177,44 @@ class CaptureService : Service() {
     companion object {
         const val ACTION_STOP = "com.ilopezluna.murmur.action.STOP_CAPTURE"
         const val MAX_PENDING_CHUNKS = 200
+        private const val MAX_ENCODE_QUEUE = 16
         private const val CHANNEL_ID = "murmur_capture"
         private const val NOTIFICATION_ID = 1001
         val isCapturing = AtomicBoolean(false)
         val syncEvents = MutableStateFlow(0)
         val pendingClipCount = MutableStateFlow(0)
+
+        // Single-threaded background encoder so Opus encoding never blocks AudioRecord.read(),
+        // and final clips flushed during onDestroy() still finish encoding and uploading.
+        private val encodeExecutor: Executor = ThreadPoolExecutor(
+            1,
+            1,
+            0L,
+            TimeUnit.MILLISECONDS,
+            ArrayBlockingQueue(MAX_ENCODE_QUEUE),
+            { runnable -> Thread(runnable, "murmur-clip-encoder") },
+            ThreadPoolExecutor.DiscardOldestPolicy(),
+        )
+
+        internal fun enqueueClipEncode(
+            executor: Executor,
+            clipsDir: File,
+            samples: ShortArray,
+            metadata: ClipMetadata,
+            encoder: OpusEncoder,
+            onSaved: () -> Unit,
+        ) {
+            executor.execute {
+                enforcePendingClipLimit(clipsDir, MAX_PENDING_CHUNKS - 1)
+                val timestamp = Instant.ofEpochMilli(metadata.capturedAtMs).toString().replace(":", "-")
+                val clipId = "${timestamp}_${UUID.randomUUID()}"
+                // Write metadata sidecar before publishing the clip file so sync never reads a clip without its metadata.
+                val placeholderFile = File(clipsDir, "$clipId.opus")
+                metadata.writeSidecar(placeholderFile)
+                encoder.writeClip(clipsDir, clipId, samples)
+                onSaved()
+            }
+        }
 
         // Process-scoped sync coordinator so final clips flushed during onDestroy() still upload,
         // Channel.CONFLATED guarantees no clip signal is lost, and syncMutex prevents duplicate
