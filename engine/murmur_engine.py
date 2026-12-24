@@ -77,8 +77,10 @@ def _decode_wav_fast(audio_bytes: bytes) -> list[float] | None:
             if nframes > MAX_DECODED_SAMPLES:
                 raise ValueError("decoded audio exceeds maximum allowed duration")
             raw = wf.readframes(nframes)
-    except (wave.Error, EOFError) as exc:
-        raise ValueError(f"invalid WAV payload: {exc}") from exc
+    except (wave.Error, EOFError):
+        # Fall back to ffmpeg for non-PCM WAV encodings (e.g., 32-bit IEEE float);
+        # genuinely corrupt payloads will fail in ffmpeg with ValueError.
+        return None
 
     count = len(raw) // 2
     if count == 0:
@@ -93,7 +95,7 @@ def _decode_with_ffmpeg(audio_bytes: bytes, ext: str) -> list[float]:
         tmp.write(audio_bytes)
         tmp.flush()
         try:
-            proc = subprocess.Popen(
+            with subprocess.Popen(
                 [
                     "ffmpeg",
                     "-v",
@@ -110,22 +112,21 @@ def _decode_with_ffmpeg(audio_bytes: bytes, ext: str) -> list[float]:
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-            )
+            ) as proc:
+                assert proc.stdout is not None and proc.stderr is not None
+                max_bytes = MAX_DECODED_SAMPLES * 4
+                raw = proc.stdout.read(max_bytes + 4)
+                if len(raw) > max_bytes:
+                    proc.kill()
+                    proc.wait()
+                    raise ValueError("decoded audio exceeds maximum allowed duration")
+                stderr = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                if proc.wait() != 0:
+                    raise ValueError(f"ffmpeg decode failed: {stderr}")
+                if len(raw) % 4 != 0:
+                    raise ValueError("ffmpeg returned misaligned f32le PCM output")
         except FileNotFoundError as exc:
             raise ValueError("ffmpeg not found; install ffmpeg to decode compressed audio") from exc
-
-        assert proc.stdout is not None and proc.stderr is not None
-        max_bytes = MAX_DECODED_SAMPLES * 4
-        raw = proc.stdout.read(max_bytes + 4)
-        if len(raw) > max_bytes:
-            proc.kill()
-            proc.wait()
-            raise ValueError("decoded audio exceeds maximum allowed duration")
-        stderr = proc.stderr.read().decode("utf-8", errors="replace").strip()
-        if proc.wait() != 0:
-            raise ValueError(f"ffmpeg decode failed: {stderr}")
-        if len(raw) % 4 != 0:
-            raise ValueError("ffmpeg returned misaligned f32le PCM output")
 
     samples = array.array("f")
     samples.frombytes(raw)

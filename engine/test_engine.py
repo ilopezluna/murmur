@@ -6,7 +6,10 @@ from __future__ import annotations
 import io
 import json
 import math
+import pathlib
+import shutil
 import struct
+import subprocess
 import sys
 import threading
 import types
@@ -178,6 +181,45 @@ class MurmurEngineTest(unittest.TestCase):
         for bad in (b"", b"not-audio", b"RIFF"):
             with self.assertRaises(ValueError):
                 engine.process(bad, "audio/wav")
+
+    def test_decodes_float32_wav_m4a_and_opus_via_ffmpeg(self) -> None:
+        if shutil.which("ffmpeg") is None:
+            self.skipTest("ffmpeg not installed")
+
+        # 1. Existing 1s M4A fixture
+        m4a_path = (
+            pathlib.Path(__file__).resolve().parent.parent
+            / "crates/server/tests/fixtures/tone_1s.m4a"
+        )
+        m4a_pcm = murmur_engine.decode_audio_to_pcm16k(m4a_path.read_bytes(), "audio/mp4")
+        m4a_stats = murmur_engine.compute_audio_stats(m4a_pcm)
+        self.assertGreater(m4a_stats["duration_secs"], 0.8)
+        self.assertGreater(m4a_stats["rms"], 0.01)
+
+        # 2. 32-bit IEEE float WAV (rejected by stdlib wave, decoded via ffmpeg fallback)
+        wav_pcm_bytes = make_wav_bytes(duration_s=0.5, amplitude=0.25)
+        float_wav = subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "wav", "-i", "pipe:0", "-c:a", "pcm_f32le", "-f", "wav", "pipe:1"],
+            input=wav_pcm_bytes,
+            capture_output=True,
+            check=True,
+        ).stdout
+        float_pcm = murmur_engine.decode_audio_to_pcm16k(float_wav, "audio/wav")
+        float_stats = murmur_engine.compute_audio_stats(float_pcm)
+        self.assertAlmostEqual(float_stats["duration_secs"], 0.5, places=2)
+        self.assertGreater(float_stats["rms"], 0.1)
+
+        # 3. Ogg Opus compressed clip
+        opus_bytes = subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "wav", "-i", "pipe:0", "-c:a", "libopus", "-f", "ogg", "pipe:1"],
+            input=wav_pcm_bytes,
+            capture_output=True,
+            check=True,
+        ).stdout
+        opus_pcm = murmur_engine.decode_audio_to_pcm16k(opus_bytes, "audio/ogg")
+        opus_stats = murmur_engine.compute_audio_stats(opus_pcm)
+        self.assertGreater(opus_stats["duration_secs"], 0.4)
+        self.assertGreater(opus_stats["rms"], 0.1)
 
     def test_pyannote_diarizer_supports_v3_tuple_and_auth_fallback(self) -> None:
         calls: list[tuple[str, dict[str, object]]] = []

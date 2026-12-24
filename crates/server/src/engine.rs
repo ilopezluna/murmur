@@ -96,7 +96,33 @@ pub fn validate_engine_output(output: &EngineOutput) -> Result<(), PipelineError
             output.schema_version
         )));
     }
+    if !output.is_speech && !output.turns.is_empty() {
+        return Err(PipelineError::Engine(
+            "engine returned non-empty turns with is_speech=false".to_string(),
+        ));
+    }
+    let duration = output.audio.duration_secs;
+    if !duration.is_finite() || duration < 0.0 {
+        return Err(PipelineError::Engine(format!(
+            "engine returned invalid audio duration: {duration}"
+        )));
+    }
+    const TOL: f32 = 1e-3;
+    let mut prev_end: f32 = 0.0;
     for turn in &output.turns {
+        if !turn.start_secs.is_finite()
+            || !turn.end_secs.is_finite()
+            || turn.start_secs < 0.0
+            || turn.end_secs <= turn.start_secs
+            || turn.end_secs > duration + TOL
+            || turn.start_secs + TOL < prev_end
+        {
+            return Err(PipelineError::Engine(format!(
+                "engine returned invalid turn time range [{}, {}] (prev_end={prev_end}, duration={duration})",
+                turn.start_secs, turn.end_secs
+            )));
+        }
+        prev_end = turn.end_secs;
         validate_embedding(&turn.embedding)?;
     }
     Ok(())
@@ -171,9 +197,14 @@ impl Engine for HttpEngine {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().unwrap_or_default();
+            let detail = body.trim();
+            if status == reqwest::StatusCode::BAD_REQUEST {
+                return Err(PipelineError::UnsupportedFormat(format!(
+                    "engine rejected audio payload ({status}): {detail}"
+                )));
+            }
             return Err(PipelineError::Engine(format!(
-                "engine returned {status}: {}",
-                body.trim()
+                "engine returned {status}: {detail}"
             )));
         }
 
@@ -360,6 +391,63 @@ mod tests {
                 Err(PipelineError::Embedding(_))
             ));
         }
+
+        // Invalid turn timestamps: negative start, reversed range, beyond duration, overlapping.
+        let bad_turn_sets = [
+            vec![(-0.1, 0.5)],
+            vec![(0.6, 0.5)],
+            vec![(0.5, 0.5)],
+            vec![(0.0, 1.5)],
+            vec![(0.0, 0.7), (0.5, 1.0)],
+        ];
+        for ranges in bad_turn_sets {
+            out.turns = ranges
+                .into_iter()
+                .map(|(s, e)| Turn {
+                    start_secs: s,
+                    end_secs: e,
+                    speaker_local: "SPEAKER_00".into(),
+                    text: "hola".into(),
+                    language: None,
+                    language_probability: None,
+                    embedding: vec![1.0, 0.0],
+                })
+                .collect();
+            assert!(matches!(
+                validate_engine_output(&out),
+                Err(PipelineError::Engine(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn http_engine_maps_400_to_unsupported_format() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"error":"invalid WAV payload"}"#;
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        let engine = HttpEngine::new(format!("http://{addr}")).unwrap();
+        let err = engine
+            .process(EngineInput {
+                audio_bytes: b"RIFF0000WAVEbad".to_vec(),
+                content_type: Some("audio/wav".to_string()),
+                options: EngineOptions::default(),
+            })
+            .unwrap_err();
+        handle.join().unwrap();
+        assert!(matches!(err, PipelineError::UnsupportedFormat(_)));
     }
 
     #[test]
