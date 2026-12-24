@@ -9,7 +9,7 @@ use murmur_core::speaker::{
     DEFAULT_MATCH_THRESHOLD, DEFAULT_SUGGESTION_THRESHOLD, Embedding, SpeakerCluster, SpeakerError,
     SpeakerRegistry, TranscriptSegment,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use thiserror::Error;
 
 use crate::storage::{AudioStore, LocalDiskStore};
@@ -33,6 +33,15 @@ pub struct ClipCaptureMetadata {
     pub duration_ms: Option<i64>,
     pub mean_rms: Option<f64>,
     pub tz_offset_minutes: Option<i32>,
+}
+
+/// Active stored audio clip row loaded for reprocessing.
+#[derive(Debug, Clone)]
+pub struct StoredClipRow {
+    pub id: String,
+    pub file_path: String,
+    pub recorded_at: DateTime<Utc>,
+    pub capture_meta: ClipCaptureMetadata,
 }
 
 /// Timeline row returned by SQLite queries with resolved speaker attribution.
@@ -67,6 +76,113 @@ impl SqliteStore {
         let store = Self { conn };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// Opens an existing SQLite database strictly read-only without running migrations.
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, DbError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Ok(Self { conn })
+    }
+
+    /// Creates a standalone copy of `src` at `dst` using a read-only connection and `VACUUM INTO`.
+    /// Never modifies `src`.
+    pub fn copy_readonly_to(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<(), DbError> {
+        let conn = Connection::open_with_flags(
+            src,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let dst_str = dst.as_ref().to_str().ok_or_else(|| {
+            DbError::Sqlite(rusqlite::Error::InvalidPath(dst.as_ref().to_path_buf()))
+        })?;
+        conn.execute("VACUUM INTO ?1", params![dst_str])?;
+        Ok(())
+    }
+
+    /// Resets derived tables (`segments`, `processed_clips`, and optionally `speakers`)
+    /// in preparation for reprocessing while keeping `audio_clips` and `settings` intact.
+    ///
+    /// When `keep_speakers` is `true`, labelled speakers (`display_name` non-empty) are kept
+    /// so existing labels and centroids are reused for matching, while unlabelled clusters are cleared.
+    pub fn reset_for_reprocess(&mut self, keep_speakers: bool) -> Result<(), DbError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM segments", [])?;
+        tx.execute("DELETE FROM processed_clips", [])?;
+        if keep_speakers {
+            tx.execute(
+                "DELETE FROM speakers WHERE display_name IS NULL OR TRIM(display_name) = ''",
+                [],
+            )?;
+        } else {
+            tx.execute("DELETE FROM speakers", [])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lists all active (`pending_deletion = 0`) stored audio clips in chronological order
+    /// (`captured_at`, falling back to `recorded_at`, then `id`).
+    pub fn list_stored_clips_chronological(&self) -> Result<Vec<StoredClipRow>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, file_path, recorded_at, captured_at, duration_ms, mean_rms, tz_offset_minutes
+             FROM audio_clips
+             WHERE pending_deletion = 0
+             ORDER BY COALESCE(captured_at, recorded_at) ASC, id ASC",
+        )?;
+        let raw_rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<f64>>(5)?,
+                    row.get::<_, Option<i32>>(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut clips = Vec::with_capacity(raw_rows.len());
+        for (id, file_path, recorded_raw, captured_raw, duration_ms, mean_rms, tz_offset_minutes) in
+            raw_rows
+        {
+            let recorded_at = DateTime::parse_from_rfc3339(&recorded_raw)
+                .map_err(|_| DbError::InvalidTimestamp(recorded_raw))?
+                .with_timezone(&Utc);
+            let captured_at = match captured_raw {
+                Some(raw) => Some(
+                    DateTime::parse_from_rfc3339(&raw)
+                        .map_err(|_| DbError::InvalidTimestamp(raw))?
+                        .with_timezone(&Utc),
+                ),
+                None => None,
+            };
+            clips.push(StoredClipRow {
+                id,
+                file_path,
+                recorded_at,
+                capture_meta: ClipCaptureMetadata {
+                    captured_at,
+                    duration_ms,
+                    mean_rms,
+                    tz_offset_minutes,
+                },
+            });
+        }
+
+        // Exact parsed-timestamp sort so RFC3339 formatting differences (`Z` vs `+00:00`) cannot reorder clips.
+        clips.sort_by(|a, b| {
+            let ta = a.capture_meta.captured_at.unwrap_or(a.recorded_at);
+            let tb = b.capture_meta.captured_at.unwrap_or(b.recorded_at);
+            ta.cmp(&tb)
+                .then_with(|| a.recorded_at.cmp(&b.recorded_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        Ok(clips)
     }
 
     /// Opens an isolated in-memory database for deterministic tests.
@@ -186,9 +302,9 @@ impl SqliteStore {
             })
             .collect::<Result<Vec<_>, DbError>>()?;
 
-        let mut seg_stmt = self.conn.prepare(
-            "SELECT id, cluster_id, text, suggested_name FROM segments ORDER BY id ASC",
-        )?;
+        let mut seg_stmt = self
+            .conn
+            .prepare("SELECT id, cluster_id, text, suggested_name FROM segments ORDER BY id ASC")?;
         let segments = seg_stmt
             .query_map([], |row| {
                 let id: i64 = row.get(0)?;
@@ -302,6 +418,58 @@ impl SqliteStore {
         recorded_at: DateTime<Utc>,
         meta: &ClipCaptureMetadata,
     ) -> Result<Vec<TranscriptSegment>, DbError> {
+        self.record_clip_batch_inner(
+            registry,
+            processed_clip_id,
+            clip,
+            clip.map(|(id, _)| id),
+            items,
+            offsets,
+            languages,
+            recorded_at,
+            meta,
+        )
+    }
+
+    /// Persists reprocessed speakers, segments (linked to an existing `audio_clips` row), and
+    /// `processed_clips` bookkeeping without modifying `audio_clips`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_reprocessed_clip(
+        &mut self,
+        registry: &mut SpeakerRegistry,
+        clip_id: &str,
+        items: &[(String, Embedding)],
+        offsets: &[(Option<f32>, Option<f32>)],
+        languages: &[Option<String>],
+        recorded_at: DateTime<Utc>,
+        meta: &ClipCaptureMetadata,
+    ) -> Result<Vec<TranscriptSegment>, DbError> {
+        self.record_clip_batch_inner(
+            registry,
+            Some(clip_id),
+            None,
+            Some(clip_id),
+            items,
+            offsets,
+            languages,
+            recorded_at,
+            meta,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_clip_batch_inner(
+        &mut self,
+        registry: &mut SpeakerRegistry,
+        processed_clip_id: Option<&str>,
+        insert_audio_clip: Option<(&str, &str)>,
+        segment_clip_id: Option<&str>,
+        items: &[(String, Embedding)],
+        offsets: &[(Option<f32>, Option<f32>)],
+        languages: &[Option<String>],
+        recorded_at: DateTime<Utc>,
+        meta: &ClipCaptureMetadata,
+    ) -> Result<Vec<TranscriptSegment>, DbError> {
         let batch = registry.plan_batch(items)?;
         let tx = self.conn.transaction()?;
         let recorded_str = recorded_at.to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -316,7 +484,7 @@ impl SqliteStore {
             )?;
         }
 
-        if let Some((clip_id, file_path)) = clip {
+        if let Some((clip_id, file_path)) = insert_audio_clip {
             tx.execute(
                 "INSERT INTO audio_clips (id, file_path, recorded_at, captured_at, duration_ms, mean_rms, tz_offset_minutes)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -350,7 +518,6 @@ impl SqliteStore {
             )?;
         }
 
-        let clip_ref = clip.map(|(id, _)| id);
         for (idx, seg) in batch.segments.iter().enumerate() {
             let (start_secs, end_secs) = offsets.get(idx).copied().unwrap_or((None, None));
             let lang = languages.get(idx).and_then(|l| l.as_deref());
@@ -366,7 +533,7 @@ impl SqliteStore {
                     seg.cluster_id,
                     seg.text,
                     seg.suggested_name,
-                    clip_ref,
+                    segment_clip_id,
                     recorded_str,
                     captured_str,
                     meta.duration_ms,
@@ -532,7 +699,10 @@ impl SqliteStore {
     }
 
     /// Queries all transcript segments newest-first, resolving speaker display names.
-    pub fn list_timeline(&self, speaker_filter: Option<&str>) -> Result<Vec<TimelineEntry>, DbError> {
+    pub fn list_timeline(
+        &self,
+        speaker_filter: Option<&str>,
+    ) -> Result<Vec<TimelineEntry>, DbError> {
         self.list_timeline_page(speaker_filter, None, 0)
     }
 
