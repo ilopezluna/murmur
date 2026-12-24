@@ -3,104 +3,23 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::Utc;
-use murmur_core::language::{DEFAULT_LANG_MIN_PROB, DEFAULT_LANG_MIN_SECS};
-
-use crate::embedder::{
-    ONNX_DEFAULT_MATCH_THRESHOLD, ONNX_DEFAULT_SUGGESTION_THRESHOLD, OnnxSpeakerEmbedder,
-};
-use crate::engine::{Engine, InProcessEngine};
-use crate::pipeline::{
-    Diarizer, HttpAsrTranscriber, HttpDiarizer, NoopDiarizer, PipelineError, Transcriber,
-    TranscriptionResult, WhisperCliTranscriber, WhisperServerTranscriber, WholeClipVad,
-    parse_allowed_languages,
-};
+use crate::engine::{Engine, HttpEngine};
+use crate::pipeline::parse_allowed_languages;
 use crate::storage::{AudioStore, LocalDiskStore, S3Store};
 
 pub const DEFAULT_SERVER_PORT: u16 = 8787;
 
-const SPEAKER_MODEL_DOWNLOAD_URL: &str = "https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus/resolve/main/voxceleb_CAM%2B%2B.onnx";
+/// Calibrated default cosine-similarity thresholds for WeSpeaker embeddings (pyannote ResNet34-LM).
+pub const DEFAULT_SPEAKER_MATCH_THRESHOLD: f32 = 0.55;
+pub const DEFAULT_SPEAKER_SUGGESTION_THRESHOLD: f32 = 0.40;
 
-/// Selects between the local Python ASR sidecar, persistent `whisper-server`, and per-clip `whisper-cli`.
-enum ServerTranscriber {
-    AsrSidecar(HttpAsrTranscriber),
-    Cli(WhisperCliTranscriber),
-    Http(WhisperServerTranscriber),
-}
-
-impl Transcriber for ServerTranscriber {
-    fn transcribe(&self, pcm_16khz: &[f32]) -> Result<String, PipelineError> {
-        match self {
-            ServerTranscriber::AsrSidecar(asr) => asr.transcribe(pcm_16khz),
-            ServerTranscriber::Cli(cli) => cli.transcribe(pcm_16khz),
-            ServerTranscriber::Http(http) => http.transcribe(pcm_16khz),
-        }
-    }
-
-    fn transcribe_with_language(
-        &self,
-        pcm_16khz: &[f32],
-    ) -> Result<(String, Option<String>), PipelineError> {
-        match self {
-            ServerTranscriber::AsrSidecar(asr) => asr.transcribe_with_language(pcm_16khz),
-            ServerTranscriber::Cli(cli) => cli.transcribe_with_language(pcm_16khz),
-            ServerTranscriber::Http(http) => http.transcribe_with_language(pcm_16khz),
-        }
-    }
-
-    fn transcribe_with_language_at(
-        &self,
-        pcm_16khz: &[f32],
-        clip_time: chrono::DateTime<Utc>,
-    ) -> Result<(String, Option<String>), PipelineError> {
-        match self {
-            ServerTranscriber::AsrSidecar(asr) => {
-                asr.transcribe_with_language_at(pcm_16khz, clip_time)
-            }
-            ServerTranscriber::Cli(cli) => cli.transcribe_with_language_at(pcm_16khz, clip_time),
-            ServerTranscriber::Http(http) => http.transcribe_with_language_at(pcm_16khz, clip_time),
-        }
-    }
-
-    fn transcribe_with_hint(
-        &self,
-        pcm_16khz: &[f32],
-        language_hint: Option<&str>,
-        allowed_languages: &[String],
-    ) -> Result<TranscriptionResult, PipelineError> {
-        match self {
-            ServerTranscriber::AsrSidecar(asr) => {
-                asr.transcribe_with_hint(pcm_16khz, language_hint, allowed_languages)
-            }
-            ServerTranscriber::Cli(cli) => {
-                cli.transcribe_with_hint(pcm_16khz, language_hint, allowed_languages)
-            }
-            ServerTranscriber::Http(http) => {
-                http.transcribe_with_hint(pcm_16khz, language_hint, allowed_languages)
-            }
-        }
-    }
-}
-
-pub fn resolve_speaker_model_path(raw: Option<&str>) -> Result<PathBuf, String> {
-    let path = raw
-        .map(str::trim)
+pub fn resolve_engine_url(raw: Option<&str>) -> Result<String, String> {
+    raw.map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+        .map(ToString::to_string)
         .ok_or_else(|| {
-            format!(
-                "MURMUR_SPEAKER_MODEL is required. Download wespeaker_en_voxceleb_CAM++.onnx from {SPEAKER_MODEL_DOWNLOAD_URL} and set MURMUR_SPEAKER_MODEL to its path."
-            )
-        })?;
-
-    if !path.is_file() {
-        return Err(format!(
-            "MURMUR_SPEAKER_MODEL path does not exist (or is not a file): {}",
-            path.display()
-        ));
-    }
-
-    Ok(path)
+            "MURMUR_ENGINE_URL is required (e.g. http://127.0.0.1:8090). Start the Python engine with `uvicorn server:app --app-dir engine --host 127.0.0.1 --port 8090`.".to_string()
+        })
 }
 
 pub fn resolve_port(raw: Option<&str>) -> Result<u16, String> {
@@ -147,9 +66,9 @@ pub fn allowed_languages_from_env() -> Vec<String> {
 
 pub fn speaker_thresholds_from_env() -> (f32, f32) {
     let match_threshold =
-        env_f32("MURMUR_SPEAKER_MATCH_THRESHOLD").unwrap_or(ONNX_DEFAULT_MATCH_THRESHOLD);
-    let suggestion_threshold =
-        env_f32("MURMUR_SPEAKER_SUGGESTION_THRESHOLD").unwrap_or(ONNX_DEFAULT_SUGGESTION_THRESHOLD);
+        env_f32("MURMUR_SPEAKER_MATCH_THRESHOLD").unwrap_or(DEFAULT_SPEAKER_MATCH_THRESHOLD);
+    let suggestion_threshold = env_f32("MURMUR_SPEAKER_SUGGESTION_THRESHOLD")
+        .unwrap_or(DEFAULT_SPEAKER_SUGGESTION_THRESHOLD);
     assert!(
         (0.0..=1.0).contains(&match_threshold)
             && (0.0..=1.0).contains(&suggestion_threshold)
@@ -159,83 +78,14 @@ pub fn speaker_thresholds_from_env() -> (f32, f32) {
     (match_threshold, suggestion_threshold)
 }
 
-/// Builds the stateless audio processing engine from the standard `MURMUR_*` env vars.
+/// Builds the stateless HTTP audio processing engine from `MURMUR_ENGINE_URL`.
 ///
 /// Must be called outside a Tokio runtime so `reqwest::blocking::Client` never panics on drop.
-pub fn build_engine_from_env(allowed_languages: &[String]) -> Result<Arc<dyn Engine>, String> {
-    let model_path = PathBuf::from(
-        std::env::var("MURMUR_WHISPER_MODEL")
-            .unwrap_or_else(|_| "models/ggml-large-v3-turbo.bin".into()),
-    );
-    let vad_model_path = std::env::var("MURMUR_VAD_MODEL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let initial_prompt = std::env::var("MURMUR_WHISPER_PROMPT")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let asr_url = std::env::var("MURMUR_ASR_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let whisper_server_url = std::env::var("MURMUR_WHISPER_SERVER_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let lang_min_secs = env_f32("MURMUR_LANG_MIN_SECS").unwrap_or(DEFAULT_LANG_MIN_SECS);
-    let lang_min_prob = env_f32("MURMUR_LANG_MIN_PROB").unwrap_or(DEFAULT_LANG_MIN_PROB);
-
-    // Priority: MURMUR_ASR_URL (Python sidecar) > MURMUR_WHISPER_SERVER_URL > whisper-cli.
-    let transcriber = match (asr_url, whisper_server_url) {
-        (Some(url), _) => ServerTranscriber::AsrSidecar(
-            HttpAsrTranscriber::new(url)
-                .map_err(|e| format!("invalid MURMUR_ASR_URL: {e}"))?
-                .with_allowed_languages(allowed_languages.to_vec())
-                .with_initial_prompt(initial_prompt)
-                .with_language_thresholds(lang_min_secs, lang_min_prob),
-        ),
-        (None, Some(url)) => ServerTranscriber::Http(
-            WhisperServerTranscriber::new(url)
-                .map_err(|e| format!("invalid MURMUR_WHISPER_SERVER_URL: {e}"))?
-                .with_allowed_languages(allowed_languages.to_vec())
-                .with_initial_prompt(initial_prompt),
-        ),
-        (None, None) => ServerTranscriber::Cli(
-            WhisperCliTranscriber::new(model_path)
-                .with_vad_model(vad_model_path)
-                .with_allowed_languages(allowed_languages.to_vec())
-                .with_initial_prompt(initial_prompt),
-        ),
-    };
-
-    let speaker_model_path =
-        resolve_speaker_model_path(std::env::var("MURMUR_SPEAKER_MODEL").ok().as_deref())?;
-
-    eprintln!(
-        "[startup] loading ONNX speaker model from {}",
-        speaker_model_path.display()
-    );
-    let embedder = OnnxSpeakerEmbedder::from_file(&speaker_model_path)
-        .map_err(|e| format!("failed to load MURMUR_SPEAKER_MODEL: {e}"))?;
-
-    let diarize_url = std::env::var("MURMUR_DIARIZE_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let diarizer: Arc<dyn Diarizer> = match diarize_url {
-        Some(url) => Arc::new(
-            HttpDiarizer::new(url).map_err(|e| format!("invalid MURMUR_DIARIZE_URL: {e}"))?,
-        ),
-        None => Arc::new(NoopDiarizer),
-    };
-
-    Ok(Arc::new(
-        InProcessEngine::new(WholeClipVad::default(), transcriber, embedder)
-            .with_diarizer(diarizer),
-    ))
+pub fn build_engine_from_env(_allowed_languages: &[String]) -> Result<Arc<dyn Engine>, String> {
+    let url = resolve_engine_url(std::env::var("MURMUR_ENGINE_URL").ok().as_deref())?;
+    eprintln!("[startup] using audio engine at {url}");
+    let engine = HttpEngine::new(&url).map_err(|e| format!("invalid MURMUR_ENGINE_URL: {e}"))?;
+    Ok(Arc::new(engine))
 }
 
 /// Builds the configured `AudioStore` (`S3Store` if `MURMUR_S3_BUCKET` is set, else `LocalDiskStore`).
@@ -282,36 +132,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_speaker_model_path_errors_when_missing_or_blank() {
+    fn resolve_engine_url_errors_when_missing_or_blank() {
         for raw in [None, Some(""), Some("   ")] {
-            let err = resolve_speaker_model_path(raw).unwrap_err();
+            let err = resolve_engine_url(raw).unwrap_err();
             assert!(
-                err.contains("MURMUR_SPEAKER_MODEL") && err.contains("required"),
+                err.contains("MURMUR_ENGINE_URL") && err.contains("required"),
                 "expected required env var message, got: {err}"
             );
-            assert!(
-                err.contains("huggingface.co/Wespeaker/wespeaker-voxceleb-campplus"),
-                "expected download URL in message, got: {err}"
-            );
         }
-    }
-
-    #[test]
-    fn resolve_speaker_model_path_errors_when_file_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("does-not-exist.onnx");
-        let err = resolve_speaker_model_path(missing.to_str()).unwrap_err();
-        assert!(
-            err.contains("does not exist") && err.contains("does-not-exist.onnx"),
-            "expected missing file message, got: {err}"
+        assert_eq!(
+            resolve_engine_url(Some(" http://127.0.0.1:8090 ")).unwrap(),
+            "http://127.0.0.1:8090"
         );
-    }
-
-    #[test]
-    fn resolve_speaker_model_path_accepts_existing_file() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let path = resolve_speaker_model_path(file.path().to_str()).unwrap();
-        assert_eq!(path, file.path());
     }
 
     #[test]

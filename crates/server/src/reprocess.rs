@@ -831,7 +831,7 @@ mod tests {
             ("clip-ok", b"ok-bytes".to_vec(), "audio/wav"),
         ]);
         let engine = ScriptedEngine::new(vec![
-            Err(PipelineError::Transcription(
+            Err(PipelineError::Engine(
                 "synthetic engine error".to_string(),
             )),
             Ok(sample_output("survived", "en", vec![1.0, 0.0, 0.0])),
