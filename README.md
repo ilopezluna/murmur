@@ -46,6 +46,7 @@ Required:
 Optional:
 - `MURMUR_PORT=8787` (default): TCP port `murmur-server` binds on `0.0.0.0`.
 - `MURMUR_DB_PATH`: override the SQLite database file path (defaults to `<MURMUR_DATA_DIR>/murmur.db`).
+- `MURMUR_READ_ONLY_AUDIO=1`: disable audio writes/deletes and retention cleanup (recommended when serving a reprocessed DB copy that shares the original audio store).
 - `MURMUR_SPEAKER_MATCH_THRESHOLD` / `MURMUR_SPEAKER_SUGGESTION_THRESHOLD`: override cosine-similarity thresholds (default `0.55` / `0.40`).
 - `MURMUR_ASR_URL=http://127.0.0.1:8090`: sends clips to the local Python `faster-whisper` ASR sidecar (takes priority over `MURMUR_WHISPER_SERVER_URL` and `MURMUR_WHISPER_MODEL`; when unset, the existing `whisper-server` / `whisper-cli` paths remain active).
 - `MURMUR_WHISPER_SERVER_URL=http://127.0.0.1:8080`: sends clips to a persistent `whisper-server` daemon (keeps the model loaded in RAM/Metal for sub-second transcription instead of reloading `whisper-cli` per clip). Start it with `whisper-server -m ./models/ggml-large-v3-turbo.bin --port 8080 -bs 5`.
@@ -144,13 +145,14 @@ MURMUR_DIARIZE_URL=http://127.0.0.1:8090 \
   --dst-db ./data/murmur_reprocessed.db
 ```
 
-3. Review the reprocessed copy by starting a second server instance on another port while keeping the original database untouched:
+3. Review the reprocessed copy by starting a second server instance on another port with `MURMUR_READ_ONLY_AUDIO=1` (prevents retention cleanup or writes from touching the shared original audio files) while keeping the original database untouched:
 
 ```sh
 MURMUR_API_TOKEN=change-me-secret \
 MURMUR_DATA_DIR=./data \
 MURMUR_DB_PATH=./data/murmur_reprocessed.db \
 MURMUR_PORT=8789 \
+MURMUR_READ_ONLY_AUDIO=1 \
 MURMUR_SPEAKER_MODEL=./models/wespeaker_en_voxceleb_CAM++.onnx \
   cargo run --release -p murmur-server --bin murmur-server
 ```

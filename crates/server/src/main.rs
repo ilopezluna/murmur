@@ -8,9 +8,11 @@ use murmur_core::conversation::DEFAULT_CONVERSATION_GAP_SECS;
 use murmur_server::api::{self, AppState};
 use murmur_server::config::{
     allowed_languages_from_env, build_audio_store_from_env, build_engine_from_env,
-    data_dir_from_env, resolve_db_path, resolve_port, speaker_thresholds_from_env,
+    data_dir_from_env, read_only_audio_from_env, resolve_db_path, resolve_port,
+    speaker_thresholds_from_env,
 };
 use murmur_server::db::SqliteStore;
+use murmur_server::storage::{AudioStore, ReadOnlyAudioStore};
 use tokio::sync::Semaphore;
 
 fn main() {
@@ -55,7 +57,14 @@ fn main() {
 
     let runtime = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
 
+    let read_only_audio = read_only_audio_from_env();
     let audio_store = match build_audio_store_from_env(&data_dir, runtime.handle().clone()) {
+        Ok(store) if read_only_audio => {
+            eprintln!(
+                "[startup] read-only audio mode enabled (MURMUR_READ_ONLY_AUDIO): retention cleanup and audio writes/deletes disabled"
+            );
+            Arc::new(ReadOnlyAudioStore::new(store)) as Arc<dyn AudioStore>
+        }
         Ok(store) => store,
         Err(msg) => {
             eprintln!("[startup] error: {msg}");
@@ -64,7 +73,9 @@ fn main() {
     };
 
     let mut store = SqliteStore::open(&db_path).expect("failed to open sqlite db");
-    if let Err(err) = store.run_retention_cleanup_with_store(Utc::now(), audio_store.as_ref()) {
+    if !read_only_audio
+        && let Err(err) = store.run_retention_cleanup_with_store(Utc::now(), audio_store.as_ref())
+    {
         eprintln!("warning: startup retention cleanup failed: {err}");
     }
     let registry = store
@@ -90,58 +101,63 @@ fn main() {
     });
 
     runtime.block_on(async move {
-        let cleanup_state = state.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(3600));
-            interval.tick().await; // skip immediate tick (already ran at startup)
-            loop {
-                interval.tick().await;
-                let state_for_blocking = cleanup_state.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    // 1. Collect & mark deletion targets under a short DB lock.
-                    let targets = {
-                        let Ok(mut guard) = state_for_blocking.store.lock() else {
-                            return;
-                        };
-                        let mut list = guard.list_pending_deletions().unwrap_or_default();
-                        if let (Ok(policy), Ok(clips)) =
-                            (guard.retention_policy(), guard.list_clips())
-                        {
-                            let eval = policy.evaluate(&clips, Utc::now());
-                            if !eval.expired_ids.is_empty()
-                                && let Ok(marked) = guard.mark_clips_for_deletion(&eval.expired_ids)
+        if !read_only_audio {
+            let cleanup_state = state.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(3600));
+                interval.tick().await; // skip immediate tick (already ran at startup)
+                loop {
+                    interval.tick().await;
+                    let state_for_blocking = cleanup_state.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        // 1. Collect & mark deletion targets under a short DB lock.
+                        let targets = {
+                            let Ok(mut guard) = state_for_blocking.store.lock() else {
+                                return;
+                            };
+                            let mut list = guard.list_pending_deletions().unwrap_or_default();
+                            if let (Ok(policy), Ok(clips)) =
+                                (guard.retention_policy(), guard.list_clips())
                             {
-                                list.extend(marked);
+                                let eval = policy.evaluate(&clips, Utc::now());
+                                if !eval.expired_ids.is_empty()
+                                    && let Ok(marked) =
+                                        guard.mark_clips_for_deletion(&eval.expired_ids)
+                                {
+                                    list.extend(marked);
+                                }
                             }
-                        }
-                        list
-                    };
+                            list
+                        };
 
-                    // 2. Delete from AudioStore without holding the DB lock.
-                    let mut confirmed = Vec::new();
-                    for (id, key) in targets {
-                        match state_for_blocking.audio_store.delete(&id, Some(&key)) {
-                            Ok(()) => confirmed.push(id),
-                            Err(err) => {
-                                eprintln!("warning: failed to remove expired clip {id}: {err}");
+                        // 2. Delete from AudioStore without holding the DB lock.
+                        let mut confirmed = Vec::new();
+                        for (id, key) in targets {
+                            match state_for_blocking.audio_store.delete(&id, Some(&key)) {
+                                Ok(()) => confirmed.push(id),
+                                Err(err) => {
+                                    eprintln!("warning: failed to remove expired clip {id}: {err}");
+                                }
                             }
                         }
-                    }
 
-                    // 3. Reacquire DB lock briefly to remove confirmed rows.
-                    if !confirmed.is_empty()
-                        && let Ok(guard) = state_for_blocking.store.lock()
-                    {
-                        for id in confirmed {
-                            if let Err(err) = guard.confirm_clip_deleted(&id) {
-                                eprintln!("warning: failed to confirm deletion of {id}: {err}");
+                        // 3. Reacquire DB lock briefly to remove confirmed rows.
+                        if !confirmed.is_empty()
+                            && let Ok(guard) = state_for_blocking.store.lock()
+                        {
+                            for id in confirmed {
+                                if let Err(err) = guard.confirm_clip_deleted(&id) {
+                                    eprintln!(
+                                        "warning: failed to confirm deletion of {id}: {err}"
+                                    );
+                                }
                             }
                         }
-                    }
-                })
-                .await;
-            }
-        });
+                    })
+                    .await;
+                }
+            });
+        }
 
         let bind_addr = format!("0.0.0.0:{port}");
         let listener = tokio::net::TcpListener::bind(&bind_addr)

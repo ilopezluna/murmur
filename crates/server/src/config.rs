@@ -128,6 +128,13 @@ pub fn env_f32(name: &str) -> Option<f32> {
         .filter(|v| v.is_finite())
 }
 
+pub fn read_only_audio_from_env() -> bool {
+    matches!(
+        std::env::var("MURMUR_READ_ONLY_AUDIO").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE")
+    )
+}
+
 pub fn data_dir_from_env() -> PathBuf {
     PathBuf::from(std::env::var("MURMUR_DATA_DIR").unwrap_or_else(|_| "data".into()))
 }

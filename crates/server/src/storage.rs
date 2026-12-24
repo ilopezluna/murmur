@@ -1,6 +1,7 @@
 //! Pluggable audio clip storage backends (`LocalDiskStore` by default, optional `S3Store`).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use s3::creds::Credentials;
 use s3::{Bucket, Region};
@@ -252,6 +253,35 @@ impl AudioStore for S3Store {
     }
 }
 
+/// Read-only wrapper around an [`AudioStore`] that allows reads (`get`) and rejects `put`/`delete`.
+pub struct ReadOnlyAudioStore {
+    inner: Arc<dyn AudioStore>,
+}
+
+impl ReadOnlyAudioStore {
+    pub fn new(inner: Arc<dyn AudioStore>) -> Self {
+        Self { inner }
+    }
+}
+
+impl AudioStore for ReadOnlyAudioStore {
+    fn put(&self, _clip_id: &str, _bytes: &[u8], _content_type: &str) -> Result<String, StorageError> {
+        Err(StorageError::Backend(
+            "audio store is read-only (MURMUR_READ_ONLY_AUDIO)".to_string(),
+        ))
+    }
+
+    fn get(&self, clip_id: &str, stored_key: Option<&str>) -> Result<StoredAudio, StorageError> {
+        self.inner.get(clip_id, stored_key)
+    }
+
+    fn delete(&self, _clip_id: &str, _stored_key: Option<&str>) -> Result<(), StorageError> {
+        Err(StorageError::Backend(
+            "audio store is read-only (MURMUR_READ_ONLY_AUDIO)".to_string(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,5 +306,26 @@ mod tests {
 
         let err = store.get("clip-1", Some(&key)).unwrap_err();
         assert!(matches!(err, StorageError::NotFound(_)));
+    }
+
+    #[test]
+    fn read_only_audio_store_allows_get_and_rejects_put_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalDiskStore::new(dir.path()));
+        let key = disk.put("clip-ro", b"wav-bytes", "audio/wav").unwrap();
+
+        let ro = ReadOnlyAudioStore::new(disk);
+        let loaded = ro.get("clip-ro", Some(&key)).unwrap();
+        assert_eq!(loaded.bytes, b"wav-bytes");
+
+        assert!(matches!(
+            ro.put("clip-new", b"bytes", "audio/wav"),
+            Err(StorageError::Backend(_))
+        ));
+        assert!(matches!(
+            ro.delete("clip-ro", Some(&key)),
+            Err(StorageError::Backend(_))
+        ));
+        assert!(Path::new(&key).exists());
     }
 }
