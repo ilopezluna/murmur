@@ -4,6 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Authoritative local Mac server for murmur"
+default-run = "murmur-server"
+
+[[bin]]
+name = "murmur-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "murmur-reprocess"
+path = "src/bin/reprocess.rs"
 
 [dependencies]
 axum = "0.8"

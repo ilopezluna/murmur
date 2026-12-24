@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::db::{ClipCaptureMetadata, DbError, SqliteStore, TimelineEntry};
-use crate::engine::{Engine, EngineInput, EngineOptions};
+use crate::engine::{AudioInfo, Engine, EngineInput, EngineOptions, EngineOutput, Turn};
 use crate::pipeline::{AudioFormat, MAX_DECODED_SAMPLES, PipelineError, TARGET_SAMPLE_RATE};
 use crate::storage::{AudioStore, StorageError};
 
@@ -189,6 +189,67 @@ fn validate_clip_id(raw: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_string())
 }
 
+/// Computes the language hint for a clip from the previous clip's detected language.
+pub fn compute_language_hint(
+    last_language: Option<&PreviousLanguage>,
+    clip_time: DateTime<Utc>,
+    allowed_languages: &[String],
+) -> Option<String> {
+    last_language
+        .filter(|prev| {
+            let elapsed = clip_time - prev.at;
+            elapsed >= chrono::Duration::zero()
+                && elapsed <= chrono::Duration::seconds(DEFAULT_LANG_HISTORY_SECS)
+                && allowed_languages.iter().any(|l| l == &prev.language)
+        })
+        .map(|prev| prev.language.clone())
+}
+
+/// Updates the rolling language history from the last turn carrying a detected language.
+pub fn update_last_language(
+    last_language: &mut Option<PreviousLanguage>,
+    output: &EngineOutput,
+    clip_time: DateTime<Utc>,
+) {
+    if let Some(lang) = output.turns.iter().rev().find_map(|t| t.language.clone()) {
+        *last_language = Some(PreviousLanguage {
+            language: lang,
+            at: clip_time,
+        });
+    }
+}
+
+/// Fills missing duration/RMS fields on `capture_meta` from engine-computed audio metrics.
+pub fn backfill_capture_meta(capture_meta: &mut ClipCaptureMetadata, audio: &AudioInfo) {
+    if capture_meta.duration_ms.is_none() {
+        let computed_ms = ((audio.duration_secs as f64) * 1000.0).round() as i64;
+        capture_meta.duration_ms = Some(computed_ms.clamp(0, MAX_CLIP_DURATION_MS));
+    }
+    if capture_meta.mean_rms.is_none() {
+        capture_meta.mean_rms = Some(audio.rms as f64);
+    }
+}
+
+/// Splits engine turns into the parallel vectors expected by `SqliteStore` batch persistence.
+#[allow(clippy::type_complexity)]
+pub fn turns_to_batch(
+    turns: Vec<Turn>,
+) -> (
+    Vec<(String, murmur_core::speaker::Embedding)>,
+    Vec<(Option<f32>, Option<f32>)>,
+    Vec<Option<String>>,
+) {
+    let mut items = Vec::with_capacity(turns.len());
+    let mut offsets = Vec::with_capacity(turns.len());
+    let mut languages = Vec::with_capacity(turns.len());
+    for turn in turns {
+        items.push((turn.text, turn.embedding));
+        offsets.push((Some(turn.start_secs), Some(turn.end_secs)));
+        languages.push(turn.language);
+    }
+    (items, offsets, languages)
+}
+
 async fn upload_clip(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -270,14 +331,7 @@ async fn upload_clip(
         .last_language
         .lock()
         .ok()
-        .and_then(|g| g.clone())
-        .filter(|prev| {
-            let elapsed = clip_time - prev.at;
-            elapsed >= chrono::Duration::zero()
-                && elapsed <= chrono::Duration::seconds(DEFAULT_LANG_HISTORY_SECS)
-                && state.allowed_languages.iter().any(|l| l == &prev.language)
-        })
-        .map(|prev| prev.language);
+        .and_then(|g| compute_language_hint(g.as_ref(), clip_time, &state.allowed_languages));
     let engine_input = EngineInput {
         audio_bytes: body.to_vec(),
         content_type: content_type.map(ToString::to_string),
@@ -290,22 +344,11 @@ async fn upload_clip(
         .await
         .map_err(|e| ApiError::Internal(format!("pipeline worker panicked: {e}")))??;
 
-    if let Some(lang) = output.turns.iter().rev().find_map(|t| t.language.clone())
-        && let Ok(mut guard) = state.last_language.lock()
-    {
-        *guard = Some(PreviousLanguage {
-            language: lang,
-            at: clip_time,
-        });
+    if let Ok(mut guard) = state.last_language.lock() {
+        update_last_language(&mut guard, &output, clip_time);
     }
 
-    if capture_meta.duration_ms.is_none() {
-        let computed_ms = ((output.audio.duration_secs as f64) * 1000.0).round() as i64;
-        capture_meta.duration_ms = Some(computed_ms.clamp(0, MAX_CLIP_DURATION_MS));
-    }
-    if capture_meta.mean_rms.is_none() {
-        capture_meta.mean_rms = Some(output.audio.rms as f64);
-    }
+    backfill_capture_meta(&mut capture_meta, &output.audio);
 
     if !output.is_speech || output.turns.is_empty() {
         eprintln!(
@@ -315,15 +358,7 @@ async fn upload_clip(
         return Ok((StatusCode::CREATED, Json(Vec::new())));
     }
 
-    let mut items: Vec<(String, murmur_core::speaker::Embedding)> =
-        Vec::with_capacity(output.turns.len());
-    let mut offsets: Vec<(Option<f32>, Option<f32>)> = Vec::with_capacity(output.turns.len());
-    let mut languages: Vec<Option<String>> = Vec::with_capacity(output.turns.len());
-    for turn in output.turns {
-        items.push((turn.text, turn.embedding));
-        offsets.push((Some(turn.start_secs), Some(turn.end_secs)));
-        languages.push(turn.language);
-    }
+    let (items, offsets, languages) = turns_to_batch(output.turns);
 
     // Persist the audio through the pluggable AudioStore before committing SQLite while
     // still holding `_permit` so two concurrent uploads with the same `clip_id` never race.

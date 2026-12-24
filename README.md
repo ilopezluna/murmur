@@ -44,6 +44,9 @@ Required:
 - `MURMUR_SPEAKER_MODEL=./models/wespeaker_en_voxceleb_CAM++.onnx`: required path to a local ONNX speaker embedding model (download `wespeaker_en_voxceleb_CAM++.onnx` from `https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus/resolve/main/voxceleb_CAM%2B%2B.onnx`). The server refuses to start if unset or if the file does not exist.
 
 Optional:
+- `MURMUR_PORT=8787` (default): TCP port `murmur-server` binds on `0.0.0.0`.
+- `MURMUR_DB_PATH`: override the SQLite database file path (defaults to `<MURMUR_DATA_DIR>/murmur.db`).
+- `MURMUR_READ_ONLY_AUDIO=1`: disable audio writes/deletes and retention cleanup (recommended when serving a reprocessed DB copy that shares the original audio store).
 - `MURMUR_SPEAKER_MATCH_THRESHOLD` / `MURMUR_SPEAKER_SUGGESTION_THRESHOLD`: override cosine-similarity thresholds (default `0.55` / `0.40`).
 - `MURMUR_ASR_URL=http://127.0.0.1:8090`: sends clips to the local Python `faster-whisper` ASR sidecar (takes priority over `MURMUR_WHISPER_SERVER_URL` and `MURMUR_WHISPER_MODEL`; when unset, the existing `whisper-server` / `whisper-cli` paths remain active).
 - `MURMUR_WHISPER_SERVER_URL=http://127.0.0.1:8080`: sends clips to a persistent `whisper-server` daemon (keeps the model loaded in RAM/Metal for sub-second transcription instead of reloading `whisper-cli` per clip). Start it with `whisper-server -m ./models/ggml-large-v3-turbo.bin --port 8080 -bs 5`.
@@ -110,7 +113,49 @@ Then benchmark any Whisper model against your golden set with automatic overall,
 python3 scripts/eval_clips.py --golden ./data/golden_set.jsonl --model ./models/ggml-large-v3.bin --langs auto,ca,es
 ```
 
-The server listens on `0.0.0.0:8787`. Expose it over HTTPS (for example, `tailscale serve 8787`) so the bearer token is never sent in cleartext.
+The server listens on `0.0.0.0:8787` (override with `MURMUR_PORT`). Expose it over HTTPS (for example, `tailscale serve 8787`) so the bearer token is never sent in cleartext.
+
+### Reprocessing stored clips
+
+`murmur-reprocess` re-runs the current pipeline (including within-clip diarization when `MURMUR_DIARIZE_URL` is set) over all already-stored audio clips in chronological order, writing the new results into a **copy** of the SQLite database. The original database is opened read-only and is never modified, and stored audio files are treated as read-only inputs.
+
+Prerequisites:
+- **Retained raw audio** must be available in local disk (`MURMUR_DATA_DIR/clips`) or S3 (`MURMUR_S3_*`). Clips whose audio has expired or been deleted are skipped with a warning.
+- **Sidecar (optional, for ASR / diarization)**: Python >= 3.10 with `sidecar/requirements.txt` installed, `HF_TOKEN` exported after accepting the pyannote Hugging Face licence, and `MURMUR_DIARIZE_URL=http://127.0.0.1:8090` set.
+
+1. Preview how many clips will be processed and whether any audio is missing (`--dry-run` writes nothing):
+
+```sh
+MURMUR_DATA_DIR=./data \
+  cargo run --release -p murmur-server --bin murmur-reprocess -- \
+  --src-db ./data/murmur.db \
+  --dst-db ./data/murmur_reprocessed.db \
+  --dry-run
+```
+
+2. Run the reprocessing pass into the copy DB (pass `--keep-speakers` to reuse existing labelled speakers, `--limit N` for a quick trial, or `--yes-overwrite` to replace an existing destination copy):
+
+```sh
+MURMUR_DATA_DIR=./data \
+MURMUR_SPEAKER_MODEL=./models/wespeaker_en_voxceleb_CAM++.onnx \
+MURMUR_ASR_URL=http://127.0.0.1:8090 \
+MURMUR_DIARIZE_URL=http://127.0.0.1:8090 \
+  cargo run --release -p murmur-server --bin murmur-reprocess -- \
+  --src-db ./data/murmur.db \
+  --dst-db ./data/murmur_reprocessed.db
+```
+
+3. Review the reprocessed copy by starting a second server instance on another port with `MURMUR_READ_ONLY_AUDIO=1` (prevents retention cleanup or writes from touching the shared original audio files) while keeping the original database untouched:
+
+```sh
+MURMUR_API_TOKEN=change-me-secret \
+MURMUR_DATA_DIR=./data \
+MURMUR_DB_PATH=./data/murmur_reprocessed.db \
+MURMUR_PORT=8789 \
+MURMUR_READ_ONLY_AUDIO=1 \
+MURMUR_SPEAKER_MODEL=./models/wespeaker_en_voxceleb_CAM++.onnx \
+  cargo run --release -p murmur-server --bin murmur-server
+```
 
 ### 2. Android Client
 
