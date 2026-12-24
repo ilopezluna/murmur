@@ -29,7 +29,8 @@ Accept the Hugging Face licence for [`pyannote/speaker-diarization-3.1`](https:/
 
 ```sh
 brew install ffmpeg
-python3 -m venv .venv-engine && source .venv-engine/bin/activate
+python3.12 -m venv .venv-engine && source .venv-engine/bin/activate
+pip install --upgrade pip
 pip install -r engine/requirements.txt
 
 HF_TOKEN=<your-hf-token> \
