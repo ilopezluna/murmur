@@ -211,13 +211,23 @@ fn decode_to_pcm16k_mono(audio: &StoredAudio) -> Result<Vec<f32>, String> {
     }
 
     // shortcut: shells out to `ffmpeg` for Opus/M4A decoding; upgrade to pure-Rust decoder if bundling without ffmpeg.
-    let mut child = Command::new("ffmpeg")
+    // Write to a temp file rather than piping stdin so large clips (>64 KiB) never deadlock against ffmpeg stdout.
+    let mut tmp = tempfile::NamedTempFile::new()
+        .map_err(|e| format!("failed to create temp file for ffmpeg decode: {e}"))?;
+    tmp.write_all(&audio.bytes)
+        .map_err(|e| format!("failed to write temp audio file: {e}"))?;
+    tmp.flush()
+        .map_err(|e| format!("failed to flush temp audio file: {e}"))?;
+
+    let output = Command::new("ffmpeg")
         .args([
             "-hide_banner",
             "-loglevel",
             "error",
             "-i",
-            "pipe:0",
+        ])
+        .arg(tmp.path())
+        .args([
             "-f",
             "f32le",
             "-ac",
@@ -226,19 +236,11 @@ fn decode_to_pcm16k_mono(audio: &StoredAudio) -> Result<Vec<f32>, String> {
             "16000",
             "pipe:1",
         ])
-        .stdin(Stdio::piped())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn ffmpeg for audio decoding: {e}"))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&audio.bytes);
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("ffmpeg wait failed: {e}"))?;
+        .output()
+        .map_err(|e| format!("failed to run ffmpeg for audio decoding: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("ffmpeg decode failed: {}", stderr.trim()));
