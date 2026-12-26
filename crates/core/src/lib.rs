@@ -1,3 +1,4 @@
-//! Pure domain logic for `murmur` audio clip ingestion, day queries, and HTTP range streaming.
+//! Pure domain logic for `murmur` audio clip ingestion, streaming, and speaker identification.
 
 pub mod clip;
+pub mod speaker;

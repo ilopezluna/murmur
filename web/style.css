@@ -1,0 +1,198 @@
+:root {
+  color-scheme: light dark;
+  --bg: #0f1115;
+  --surface: #181b22;
+  --border: #2a2f3a;
+  --text: #eef1f6;
+  --muted: #9aa3b2;
+  --accent: #5b8cff;
+  --accent-soft: rgba(91, 140, 255, 0.16);
+  --warn: #e0a84b;
+  --danger: #e05a5a;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f5f7fb;
+    --surface: #ffffff;
+    --border: #dde2ec;
+    --text: #161922;
+    --muted: #5d6678;
+    --accent: #2f66f5;
+    --accent-soft: rgba(47, 102, 245, 0.12);
+    --warn: #b4770e;
+    --danger: #c73737;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.45;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+
+.brand { display: flex; align-items: baseline; gap: 12px; }
+.brand h1 { margin: 0; font-size: 1.2rem; }
+.status { font-size: 0.85rem; color: var(--muted); }
+
+.panel {
+  max-width: 760px;
+  margin: 12px auto 0;
+  padding: 12px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.panel.hidden { display: none; }
+.panel label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 6px; }
+
+.row { display: flex; gap: 8px; }
+.row input { flex: 1; }
+
+.container {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 16px;
+}
+
+.controls { display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px; }
+
+.date-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+input[type="date"], input[type="text"], input[type="password"] {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 0.95rem;
+}
+
+.btn {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+.btn:hover { border-color: var(--accent); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.btn-ghost { background: transparent; }
+.btn-danger { color: var(--danger); border-color: transparent; background: transparent; }
+.btn-danger:hover { border-color: var(--danger); }
+
+.filter-bar, .chip-grid, .participants {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 0.85rem;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+.chip.labeled {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.chip.suggested { border-color: var(--warn); color: var(--warn); }
+.chip.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+
+.clips-list { display: flex; flex-direction: column; gap: 12px; }
+
+.clip-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.clip-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.clip-time { font-weight: 600; font-size: 1rem; }
+.clip-meta { font-size: 0.85rem; color: var(--muted); }
+
+.clip-audio-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.clip-audio-row audio { flex: 1; height: 36px; }
+
+.empty {
+  text-align: center;
+  padding: 40px 16px;
+  color: var(--muted);
+}
+
+.muted { color: var(--muted); font-size: 0.88rem; margin: 4px 0 12px; }
+
+.dialog {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px;
+  width: min(420px, calc(100vw - 32px));
+}
+.dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
+.dialog h2 { margin: 0; font-size: 1.1rem; }
+.dialog label { display: block; margin-top: 12px; margin-bottom: 4px; font-size: 0.85rem; color: var(--muted); }
+.dialog input[type="text"] { width: 100%; }
+
+.scope-group {
+  margin: 14px 0 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.scope-group legend { font-size: 0.8rem; color: var(--muted); padding: 0 4px; }
+.radio { display: flex !important; align-items: center; gap: 8px; margin: 6px 0 !important; color: var(--text) !important; }
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}

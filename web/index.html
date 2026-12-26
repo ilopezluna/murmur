@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>murmur</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>murmur</h1>
+      <span id="status" class="status">Ready</span>
+    </div>
+    <button id="token-toggle" class="btn btn-ghost" type="button">API Token</button>
+  </header>
+
+  <section id="token-panel" class="panel hidden">
+    <label for="token-input">Bearer token (<code>MURMUR_API_TOKEN</code>)</label>
+    <div class="row">
+      <input id="token-input" type="password" placeholder="Paste MURMUR_API_TOKEN" autocomplete="off">
+      <button id="token-save" class="btn btn-primary" type="button">Save</button>
+    </div>
+  </section>
+
+  <main class="container">
+    <section class="controls">
+      <div class="date-nav">
+        <button id="prev-day" class="btn" type="button">&larr; Prev</button>
+        <input id="date-input" type="date">
+        <button id="next-day" class="btn" type="button">Next &rarr;</button>
+        <button id="refresh-btn" class="btn" type="button">Refresh</button>
+      </div>
+      <div id="speaker-filter" class="filter-bar"></div>
+    </section>
+
+    <section id="clips-list" class="clips-list"></section>
+  </main>
+
+  <dialog id="label-dialog" class="dialog">
+    <form method="dialog" id="label-form">
+      <h2 id="dialog-title">Label voice</h2>
+      <p id="dialog-subtitle" class="muted"></p>
+
+      <div id="existing-speakers" class="chip-grid"></div>
+
+      <label for="speaker-name-input">Speaker name</label>
+      <input id="speaker-name-input" type="text" placeholder="e.g. Alice" required autocomplete="off">
+
+      <fieldset class="scope-group">
+        <legend>Apply to</legend>
+        <label class="radio">
+          <input type="radio" name="scope" value="cluster" checked>
+          <span>All clips of this voice</span>
+        </label>
+        <label class="radio">
+          <input type="radio" name="scope" value="clip">
+          <span>Only this clip</span>
+        </label>
+      </fieldset>
+
+      <div class="dialog-actions">
+        <button id="dialog-cancel" class="btn btn-ghost" type="button">Cancel</button>
+        <button class="btn btn-primary" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

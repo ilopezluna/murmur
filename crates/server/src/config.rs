@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use murmur_core::speaker::{DEFAULT_MATCH_THRESHOLD, DEFAULT_SUGGESTION_THRESHOLD};
+
 use crate::storage::{AudioStore, LocalDiskStore, S3Store};
 
 pub const DEFAULT_SERVER_PORT: u16 = 8787;
@@ -27,6 +29,37 @@ pub fn resolve_db_path(data_dir: &Path, raw_override: Option<&str>) -> PathBuf {
 
 pub fn data_dir_from_env() -> PathBuf {
     PathBuf::from(std::env::var("MURMUR_DATA_DIR").unwrap_or_else(|_| "data".into()))
+}
+
+pub fn speaker_model_path_from_env() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("MURMUR_SPEAKER_MODEL") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let default_path = PathBuf::from("models/wespeaker_en_voxceleb_CAM++.onnx");
+    default_path.is_file().then_some(default_path)
+}
+
+pub fn speaker_thresholds_from_env() -> (f32, f32) {
+    let parse_f32 = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+    };
+    let match_threshold =
+        parse_f32("MURMUR_SPEAKER_MATCH_THRESHOLD").unwrap_or(DEFAULT_MATCH_THRESHOLD);
+    let suggestion_threshold =
+        parse_f32("MURMUR_SPEAKER_SUGGESTION_THRESHOLD").unwrap_or(DEFAULT_SUGGESTION_THRESHOLD);
+    assert!(
+        (0.0..=1.0).contains(&match_threshold)
+            && (0.0..=1.0).contains(&suggestion_threshold)
+            && suggestion_threshold <= match_threshold,
+        "invalid speaker thresholds: match={match_threshold}, suggestion={suggestion_threshold}"
+    );
+    (match_threshold, suggestion_threshold)
 }
 
 /// Builds the configured `AudioStore` (`S3Store` if `MURMUR_S3_BUCKET` is set, else `LocalDiskStore`).

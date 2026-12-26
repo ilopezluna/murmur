@@ -5,8 +5,11 @@ use std::sync::{Arc, Mutex};
 use murmur_server::api::{self, AppState};
 use murmur_server::config::{
     build_audio_store_from_env, data_dir_from_env, resolve_db_path, resolve_port,
+    speaker_model_path_from_env, speaker_thresholds_from_env,
 };
 use murmur_server::db::SqliteStore;
+use murmur_server::processor::{PostProcessor, ProcessorHub};
+use murmur_server::speaker_id::{SpeakerIdProcessor, WeSpeakerOnnxExtractor};
 
 fn main() {
     let data_dir = data_dir_from_env();
@@ -42,14 +45,52 @@ fn main() {
     };
 
     let store = SqliteStore::open(&db_path).expect("failed to open sqlite db");
+    let reset = store.reset_stale_running_jobs().unwrap_or(0);
+    if reset > 0 {
+        eprintln!("[startup] reset {reset} interrupted post-processing job(s)");
+    }
+    let store = Arc::new(Mutex::new(store));
 
-    let state = Arc::new(AppState {
-        store: Mutex::new(store),
-        audio_store,
-        api_token,
-    });
+    // Register asynchronous, idempotent post-processors here.
+    let mut registered_processors: Vec<Arc<dyn PostProcessor>> = Vec::new();
+    if let Some(model_path) = speaker_model_path_from_env() {
+        let (match_threshold, suggestion_threshold) = speaker_thresholds_from_env();
+        match WeSpeakerOnnxExtractor::load(&model_path, match_threshold) {
+            Ok(extractor) => {
+                eprintln!(
+                    "[startup] enabled speaker_id post-processor (model={}, match={match_threshold:.2}, suggestion={suggestion_threshold:.2})",
+                    model_path.display()
+                );
+                registered_processors.push(Arc::new(SpeakerIdProcessor::new(
+                    Arc::new(extractor),
+                    match_threshold,
+                    suggestion_threshold,
+                )));
+            }
+            Err(err) => {
+                eprintln!("[startup] warning: speaker_id disabled ({err})");
+            }
+        }
+    } else {
+        eprintln!(
+            "[startup] speaker_id post-processor disabled (set MURMUR_SPEAKER_MODEL or place models/wespeaker_en_voxceleb_CAM++.onnx)"
+        );
+    }
 
     runtime.block_on(async move {
+        let processors = ProcessorHub::spawn(
+            registered_processors,
+            store.clone(),
+            audio_store.clone(),
+        );
+
+        let state = Arc::new(AppState {
+            store,
+            audio_store,
+            processors,
+            api_token,
+        });
+
         let bind_addr = format!("0.0.0.0:{port}");
         let listener = tokio::net::TcpListener::bind(&bind_addr)
             .await
