@@ -9,11 +9,17 @@ pub const DEFAULT_MATCH_THRESHOLD: f32 = 0.55;
 /// Default cosine-similarity threshold for a labeled-speaker suggestion (`Alice?`).
 pub const DEFAULT_SUGGESTION_THRESHOLD: f32 = 0.40;
 
-/// Sliding-window duration (seconds) for multi-speaker separation within a single clip.
-pub const WINDOW_SECS: f32 = 2.5;
+/// Sliding-window duration (seconds) for multi-speaker separation within longer clips.
+pub const WINDOW_SECS: f32 = 3.0;
 
 /// Sliding-window hop (seconds) between consecutive windows.
-pub const HOP_SECS: f32 = 1.25;
+pub const HOP_SECS: f32 = 1.5;
+
+/// Clips up to this duration (seconds) are embedded as a single voice to avoid over-fragmentation.
+pub const SINGLE_VOICE_MAX_SECS: f32 = 5.0;
+
+/// Intra-clip cosine similarity threshold for merging sliding windows of the same voice.
+pub const INTRA_CLIP_MERGE_THRESHOLD: f32 = 0.45;
 
 /// Minimum clip duration (seconds) required to extract a reliable voice embedding.
 pub const MIN_SPEECH_SECS: f32 = 0.8;
@@ -258,9 +264,13 @@ impl SpeakerRegistry {
             }
         }
 
-        if let Some((idx, sim)) = best_all
-            && sim >= self.match_threshold
-        {
+        // Prefer a matching labeled speaker over an unlabeled cluster so old Unknowns
+        // never steal new clips from an already-labeled person.
+        let chosen = best_labeled
+            .filter(|&(_, sim)| sim >= self.match_threshold)
+            .or_else(|| best_all.filter(|&(_, sim)| sim >= self.match_threshold));
+
+        if let Some((idx, sim)) = chosen {
             let cluster = &mut self.clusters[idx];
             let prev_n = cluster.sample_count as f64;
             let new_n = prev_n + 1.0;

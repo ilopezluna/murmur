@@ -33,3 +33,11 @@ Feature: Speaker clustering, auto-labeling, suggestions, and sliding-window sepa
   Scenario: Sliding-window embeddings from two different voices in one clip separate into two participants
     When a clip has sliding windows with embeddings "A,A_similar,B,B"
     Then sliding-window clustering detects 2 distinct voices
+
+  Scenario: Labeled speaker takes priority over an unknown cluster when both meet the threshold
+    Given an empty speaker registry
+    When a voice arrives with embedding "A"
+    And I label speaker "Unknown #1" as "Alice"
+    And a voice arrives with embedding "A_borderline"
+    And a voice arrives with embedding "A_similar"
+    Then the match decision assigns speaker "Alice" with no suggestion

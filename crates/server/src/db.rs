@@ -6,7 +6,8 @@ use std::path::Path;
 use chrono::{DateTime, SecondsFormat, Utc};
 use murmur_core::clip::{Clip, ClipStatus};
 use murmur_core::speaker::{
-    DetectedVoice, Embedding, SpeakerCluster, SpeakerError, SpeakerRegistry, mean_embedding,
+    DetectedVoice, Embedding, SpeakerCluster, SpeakerError, SpeakerRegistry, cosine_similarity,
+    mean_embedding,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -375,11 +376,19 @@ impl SqliteStore {
         Ok(inserted)
     }
 
-    /// Labels or merges an entire speaker cluster retroactively across all its clips.
-    pub fn label_speaker_cluster(&mut self, speaker_id: &str, name: &str) -> Result<String, DbError> {
+    /// Labels or merges an entire speaker cluster retroactively across all its clips,
+    /// then re-evaluates remaining unlabeled participants against all labeled speakers.
+    pub fn label_speaker_cluster(
+        &mut self,
+        speaker_id: &str,
+        name: &str,
+        match_threshold: f32,
+        suggestion_threshold: f32,
+    ) -> Result<String, DbError> {
         let tx = self.conn.transaction()?;
         let clusters = load_clusters_tx(&tx)?;
-        let mut registry = SpeakerRegistry::from_clusters(clusters, 0.55, 0.40);
+        let mut registry =
+            SpeakerRegistry::from_clusters(clusters, match_threshold, suggestion_threshold);
         let (target_id, merged_from) = registry.label_or_merge(speaker_id, name)?;
 
         let target_cluster = registry
@@ -403,17 +412,20 @@ impl SqliteStore {
         }
 
         recompute_or_prune_speaker_tx(&tx, &target_id)?;
+        rematch_unknowns_tx(&tx, match_threshold, suggestion_threshold)?;
         tx.commit()?;
         Ok(target_id)
     }
 
     /// Reassigns a single clip participant row to an existing or newly created labeled speaker,
-    /// recalculating centroids for both old and new speakers.
+    /// recalculates centroids, and re-evaluates remaining unlabeled participants.
     pub fn reassign_clip_participant(
         &mut self,
         clip_id: &str,
         participant_id: i64,
         name: &str,
+        match_threshold: f32,
+        suggestion_threshold: f32,
     ) -> Result<String, DbError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -476,6 +488,7 @@ impl SqliteStore {
         if old_speaker_id != target_id {
             recompute_or_prune_speaker_tx(&tx, &old_speaker_id)?;
         }
+        rematch_unknowns_tx(&tx, match_threshold, suggestion_threshold)?;
 
         tx.commit()?;
         Ok(target_id)
@@ -674,5 +687,70 @@ fn recompute_or_prune_speaker_tx(
         "UPDATE speakers SET centroid_json = ?1, sample_count = ?2 WHERE id = ?3",
         params![centroid_json, embeddings.len() as i64, speaker_id],
     )?;
+    Ok(())
+}
+
+/// Re-evaluates all currently unlabeled `clip_participants` against labeled speaker centroids:
+/// auto-assigns those `>= match_threshold` and attaches `suggested_name` for `>= suggestion_threshold`.
+fn rematch_unknowns_tx(
+    tx: &rusqlite::Transaction<'_>,
+    match_threshold: f32,
+    suggestion_threshold: f32,
+) -> Result<(), DbError> {
+    let labeled: Vec<SpeakerCluster> = load_clusters_tx(tx)?
+        .into_iter()
+        .filter(|c| c.is_labeled())
+        .collect();
+    if labeled.is_empty() {
+        return Ok(());
+    }
+
+    let unlabeled_rows: Vec<(i64, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT cp.id, cp.speaker_id, cp.embedding_json
+             FROM clip_participants cp
+             JOIN speakers s ON s.id = cp.speaker_id
+             WHERE s.display_name IS NULL OR TRIM(s.display_name) = ''",
+        )?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut affected_speakers: HashSet<String> = HashSet::new();
+    for (part_id, old_speaker_id, emb_json) in unlabeled_rows {
+        let emb: Embedding = serde_json::from_str(&emb_json)?;
+        let mut best: Option<(&SpeakerCluster, f32)> = None;
+        for sp in &labeled {
+            if let Ok(sim) = cosine_similarity(&emb, &sp.centroid)
+                && best.is_none_or(|(_, b)| sim > b)
+            {
+                best = Some((sp, sim));
+            }
+        }
+        if let Some((sp, sim)) = best {
+            if sim >= match_threshold {
+                tx.execute(
+                    "UPDATE clip_participants SET speaker_id = ?1, suggested_name = NULL, confidence = ?2 WHERE id = ?3",
+                    params![sp.id, sim, part_id],
+                )?;
+                affected_speakers.insert(old_speaker_id);
+                affected_speakers.insert(sp.id.clone());
+            } else if sim >= suggestion_threshold {
+                tx.execute(
+                    "UPDATE clip_participants SET suggested_name = ?1, confidence = ?2 WHERE id = ?3",
+                    params![sp.label(), sim, part_id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE clip_participants SET suggested_name = NULL WHERE id = ?1",
+                    params![part_id],
+                )?;
+            }
+        }
+    }
+
+    for sid in affected_speakers {
+        recompute_or_prune_speaker_tx(tx, &sid)?;
+    }
     Ok(())
 }

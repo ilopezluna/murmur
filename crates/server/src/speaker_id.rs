@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use murmur_core::clip::AudioFormat;
 use murmur_core::speaker::{
-    DetectedVoice, Embedding, HOP_SECS, MIN_SPEECH_SECS, WINDOW_SECS, cluster_window_embeddings,
-    normalize_embedding,
+    DetectedVoice, Embedding, HOP_SECS, INTRA_CLIP_MERGE_THRESHOLD, MIN_SPEECH_SECS,
+    SINGLE_VOICE_MAX_SECS, WINDOW_SECS, cluster_window_embeddings, normalize_embedding,
 };
 use ort::environment::Environment;
 use ort::session::Session;
@@ -99,9 +99,10 @@ impl VoiceExtractor for WeSpeakerOnnxExtractor {
 
         let window_samples = (WINDOW_SECS * SAMPLE_RATE as f32) as usize;
         let hop_samples = (HOP_SECS * SAMPLE_RATE as f32) as usize;
+        let single_max_samples = (SINGLE_VOICE_MAX_SECS * SAMPLE_RATE as f32) as usize;
 
         let mut windows: Vec<(f32, f32, Embedding)> = Vec::new();
-        if samples.len() <= window_samples + hop_samples / 2 {
+        if samples.len() <= single_max_samples {
             let emb = self.run_embedding(&samples)?;
             windows.push((0.0, duration_secs, emb));
         } else {
@@ -131,7 +132,8 @@ impl VoiceExtractor for WeSpeakerOnnxExtractor {
             return Ok(Vec::new());
         }
 
-        cluster_window_embeddings(&windows, self.window_merge_threshold).map_err(|e| e.to_string())
+        cluster_window_embeddings(&windows, self.window_merge_threshold.min(INTRA_CLIP_MERGE_THRESHOLD))
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -254,8 +256,12 @@ pub fn compute_fbank_80(samples: &[f32]) -> Vec<[f32; NUM_MEL_BINS]> {
     }
 
     let num_frames = 1 + (samples.len() - FRAME_LEN) / FRAME_HOP;
+    // Kaldi Povey window: (0.5 - 0.5 * cos(2*pi*i/(N-1)))^0.85, matching torchaudio/WeSpeaker.
     let window: Vec<f32> = (0..FRAME_LEN)
-        .map(|i| 0.54 - 0.46 * (2.0 * PI * i as f32 / (FRAME_LEN - 1) as f32).cos())
+        .map(|i| {
+            let hann = 0.5 - 0.5 * (2.0 * PI * i as f32 / (FRAME_LEN - 1) as f32).cos();
+            hann.max(0.0).powf(0.85)
+        })
         .collect();
     let mel_bank = build_mel_filterbank(SAMPLE_RATE, FFT_SIZE, NUM_MEL_BINS, 20.0, 7600.0);
 
@@ -271,11 +277,11 @@ pub fn compute_fbank_80(samples: &[f32]) -> Vec<[f32; NUM_MEL_BINS]> {
         let start = f * FRAME_HOP;
         let frame = &samples[start..start + FRAME_LEN];
 
-        // Remove DC offset and apply pre-emphasis (0.97) + Hamming window.
-        let mean = frame.iter().sum::<f32>() / FRAME_LEN as f32;
-        let mut prev = frame[0] - mean;
+        // Scale to Kaldi int16 range ([-32768, 32767]) so quiet speech never hits the log floor.
+        let mean = (frame.iter().sum::<f32>() / FRAME_LEN as f32) * 32768.0;
+        let mut prev = frame[0] * 32768.0 - mean;
         for (i, &s) in frame.iter().enumerate() {
-            let centered = s - mean;
+            let centered = s * 32768.0 - mean;
             let pre = if i == 0 {
                 centered * (1.0 - 0.97)
             } else {

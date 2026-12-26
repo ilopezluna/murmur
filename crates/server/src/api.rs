@@ -33,6 +33,8 @@ pub struct AppState {
     pub audio_store: Arc<dyn AudioStore>,
     pub processors: ProcessorHub,
     pub api_token: String,
+    pub match_threshold: f32,
+    pub suggestion_threshold: f32,
 }
 
 #[derive(Serialize)]
@@ -441,7 +443,12 @@ async fn label_speaker(
         .store
         .lock()
         .map_err(|_| ApiError::Internal("store lock poisoned".to_string()))?;
-    store.label_speaker_cluster(&speaker_id, &req.name)?;
+    store.label_speaker_cluster(
+        &speaker_id,
+        &req.name,
+        state.match_threshold,
+        state.suggestion_threshold,
+    )?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -456,7 +463,13 @@ async fn reassign_participant(
         .store
         .lock()
         .map_err(|_| ApiError::Internal("store lock poisoned".to_string()))?;
-    store.reassign_clip_participant(&clip_id, participant_id, &req.name)?;
+    store.reassign_clip_participant(
+        &clip_id,
+        participant_id,
+        &req.name,
+        state.match_threshold,
+        state.suggestion_threshold,
+    )?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -522,6 +535,8 @@ mod tests {
             audio_store: Arc::new(LocalDiskStore::new(clips_dir)),
             processors: ProcessorHub::default(),
             api_token: TEST_TOKEN.to_string(),
+            match_threshold: DEFAULT_MATCH_THRESHOLD,
+            suggestion_threshold: DEFAULT_SUGGESTION_THRESHOLD,
         })
     }
 
@@ -685,6 +700,90 @@ mod tests {
         assert_eq!(speakers[0].sample_count, 1);
         assert_eq!(speakers[1].name, "Bob");
         assert_eq!(speakers[1].sample_count, 1);
+    }
+
+    #[tokio::test]
+    async fn labeling_a_speaker_automatically_rematches_existing_unknowns() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path().join("clips"));
+        let app = router(state.clone());
+
+        let captured_ms = 1_798_279_200_000_i64;
+        for (id, offset) in [("c1", 0), ("c2", 5000)] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/clips")
+                .header("authorization", format!("Bearer {TEST_TOKEN}"))
+                .header("x-clip-id", id)
+                .header("x-captured-at-ms", (captured_ms + offset).to_string())
+                .body(Body::from(fake_opus_bytes(1)))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::CREATED
+            );
+        }
+
+        // Seed two separate unknown clusters with embeddings whose cosine similarity is ~0.60 (>= 0.55)
+        // when matched against a labeled centroid, simulating an old Unknown created before labeling.
+        {
+            let mut store = state.store.lock().unwrap();
+            store
+                .replace_clip_participants(
+                    "c1",
+                    &[DetectedVoice {
+                        start_secs: 0.0,
+                        end_secs: 2.0,
+                        embedding: vec![1.0, 0.0, 0.0],
+                    }],
+                    0.99, // force separate unknown cluster
+                    0.40,
+                )
+                .unwrap();
+            store
+                .replace_clip_participants(
+                    "c2",
+                    &[DetectedVoice {
+                        start_secs: 0.0,
+                        end_secs: 2.0,
+                        embedding: vec![0.8, 0.6, 0.0],
+                    }],
+                    0.99, // force Unknown #2
+                    0.40,
+                )
+                .unwrap();
+        }
+
+        // Label Unknown #2 as Alice -> Unknown #1 (cos = 0.8 >= 0.55) should automatically become Alice!
+        let label_req = Request::builder()
+            .method("POST")
+            .uri("/api/speakers/Unknown%20%232/label")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"name":"Alice"}"#))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(label_req).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+
+        let list_req = Request::builder()
+            .uri("/api/clips?date=2026-12-26&tz_offset_minutes=0")
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let body = app
+            .oneshot(list_req)
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let clips: Vec<ClipWithParticipants> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(clips[0].participants[0].speaker_label, "Alice");
+        assert_eq!(clips[1].participants[0].speaker_label, "Alice");
     }
 
     #[tokio::test]

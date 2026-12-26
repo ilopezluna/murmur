@@ -51,10 +51,11 @@ fn main() {
     }
     let store = Arc::new(Mutex::new(store));
 
+    let (match_threshold, suggestion_threshold) = speaker_thresholds_from_env();
+
     // Register asynchronous, idempotent post-processors here.
     let mut registered_processors: Vec<Arc<dyn PostProcessor>> = Vec::new();
     if let Some(model_path) = speaker_model_path_from_env() {
-        let (match_threshold, suggestion_threshold) = speaker_thresholds_from_env();
         match WeSpeakerOnnxExtractor::load(&model_path, match_threshold) {
             Ok(extractor) => {
                 eprintln!(
@@ -89,6 +90,8 @@ fn main() {
             audio_store,
             processors,
             api_token,
+            match_threshold,
+            suggestion_threshold,
         });
 
         let bind_addr = format!("0.0.0.0:{port}");
