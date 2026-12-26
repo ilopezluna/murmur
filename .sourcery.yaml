@@ -1,0 +1,9 @@
+ignore:
+  - target/
+  - android/.gradle/
+  - android/**/build/
+
+review:
+  request_review: owner
+  enable_summary: true
+  review_comments: true

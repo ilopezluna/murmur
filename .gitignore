@@ -1,0 +1,23 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# SQLite / local data
+*.db
+*.db-shm
+*.db-wal
+/data/
+
+# Android
+/android/.gradle/
+/android/local.properties
+/android/.idea/
+/android/**/build/
+*.apk
+*.aab
+
+# OS / Editors
+.DS_Store
+.vscode/
+.idea/

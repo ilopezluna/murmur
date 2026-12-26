@@ -1,0 +1,27 @@
+[package]
+name = "murmur-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Authoritative audio ingestion and playback server for murmur"
+default-run = "murmur-server"
+
+[[bin]]
+name = "murmur-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+murmur-core = { path = "../core" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rust-s3 = { version = "0.35", default-features = false, features = ["tokio-rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
